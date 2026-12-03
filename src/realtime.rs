@@ -86,7 +86,8 @@ impl RealtimeClient {
             SUPABASE_ANON_KEY
         );
         let topic = format!("realtime:room:{}", room_id);
-        let ref_counter = Arc::new(AtomicU64::new(1));
+        let global_topic = "realtime:public:rooms_global";
+        let ref_counter = Arc::new(AtomicU64::new(10));
 
         while is_running.load(Ordering::Relaxed) {
             let res = connect_async(&ws_url).await;
@@ -147,6 +148,40 @@ impl RealtimeClient {
             });
             let _ = ws_stream.send(Message::Text(track_msg.to_string())).await;
 
+            // 2b. Join global presence channel so the web client's Home page sees this room as active
+            let global_join_msg = json!({
+                "topic": global_topic,
+                "event": "phx_join",
+                "payload": {
+                    "config": {
+                        "broadcast": { "self": false, "ack": false },
+                        "presence": { "key": &user.id, "enabled": true },
+                        "postgres_changes": [],
+                        "private": false
+                    }
+                },
+                "ref": "2",
+                "join_ref": "2"
+            });
+            let _ = ws_stream.send(Message::Text(global_join_msg.to_string())).await;
+
+            let global_track_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
+            let global_track_msg = json!({
+                "topic": global_topic,
+                "event": "presence",
+                "payload": {
+                    "type": "presence",
+                    "event": "track",
+                    "payload": {
+                        "room_id": &room_id,
+                        "user_id": &user.id
+                    }
+                },
+                "ref": global_track_ref.to_string(),
+                "join_ref": "2"
+            });
+            let _ = ws_stream.send(Message::Text(global_track_msg.to_string())).await;
+
             is_connected.store(true, Ordering::Relaxed);
             let _ = tx_in.send(RealtimeEvent::Connected);
 
@@ -190,6 +225,24 @@ impl RealtimeClient {
                             "join_ref": "1"
                         });
                         let _ = ws_stream.send(Message::Text(p_msg.to_string())).await;
+
+                        // Refresh global room presence
+                        let gp_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
+                        let gp_msg = json!({
+                            "topic": global_topic,
+                            "event": "presence",
+                            "payload": {
+                                "type": "presence",
+                                "event": "track",
+                                "payload": {
+                                    "room_id": &room_id,
+                                    "user_id": &user.id
+                                }
+                            },
+                            "ref": gp_ref.to_string(),
+                            "join_ref": "2"
+                        });
+                        let _ = ws_stream.send(Message::Text(gp_msg.to_string())).await;
                     }
 
                     _ = poll_outgoing_timer.tick() => {
@@ -203,6 +256,15 @@ impl RealtimeClient {
                                 "join_ref": "1"
                             });
                             let _ = ws_stream.send(Message::Text(leave_msg.to_string())).await;
+                            let gp_leave_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
+                            let gp_leave_msg = json!({
+                                "topic": global_topic,
+                                "event": "phx_leave",
+                                "payload": {},
+                                "ref": gp_leave_ref.to_string(),
+                                "join_ref": "2"
+                            });
+                            let _ = ws_stream.send(Message::Text(gp_leave_msg.to_string())).await;
                             let _ = ws_stream.send(Message::Close(None)).await;
                             break;
                         }
@@ -270,10 +332,50 @@ impl RealtimeClient {
                         };
 
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
+                            let msg_topic = v["topic"].as_str().unwrap_or("");
                             let event = v["event"].as_str().unwrap_or("");
                             let payload = &v["payload"];
 
-                            if event == "broadcast" {
+                            if event == "phx_reply" && v["ref"] == "1" {
+                                // Room channel joined successfully! Re-track presence right away
+                                let t_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
+                                let t_msg = json!({
+                                    "topic": &topic,
+                                    "event": "presence",
+                                    "payload": {
+                                        "type": "presence",
+                                        "event": "track",
+                                        "payload": {
+                                            "user_email": &user.email,
+                                            "username": &user.username
+                                        }
+                                    },
+                                    "ref": t_ref.to_string(),
+                                    "join_ref": "1"
+                                });
+                                let _ = ws_stream.send(Message::Text(t_msg.to_string())).await;
+                            } else if event == "phx_reply" && v["ref"] == "2" {
+                                // Global presence channel joined successfully! Re-track room presence
+                                let gt_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
+                                let gt_msg = json!({
+                                    "topic": global_topic,
+                                    "event": "presence",
+                                    "payload": {
+                                        "type": "presence",
+                                        "event": "track",
+                                        "payload": {
+                                            "room_id": &room_id,
+                                            "user_id": &user.id
+                                        }
+                                    },
+                                    "ref": gt_ref.to_string(),
+                                    "join_ref": "2"
+                                });
+                                let _ = ws_stream.send(Message::Text(gt_msg.to_string())).await;
+                            } else if msg_topic != topic {
+                                // Ignore presence_state / presence_diff from global_topic
+                                continue;
+                            } else if event == "broadcast" {
                                 let inner = &payload["payload"];
                                 let sender = inner["sender"].as_str().unwrap_or("");
                                 if sender == user.id {
@@ -297,24 +399,6 @@ impl RealtimeClient {
                                         data: Box::new(data),
                                     });
                                 }
-                            } else if event == "phx_reply" && v["ref"] == "1" {
-                                // Channel joined successfully! Re-track presence right away
-                                let t_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-                                let t_msg = json!({
-                                    "topic": &topic,
-                                    "event": "presence",
-                                    "payload": {
-                                        "type": "presence",
-                                        "event": "track",
-                                        "payload": {
-                                            "user_email": &user.email,
-                                            "username": &user.username
-                                        }
-                                    },
-                                    "ref": t_ref.to_string(),
-                                    "join_ref": "1"
-                                });
-                                let _ = ws_stream.send(Message::Text(t_msg.to_string())).await;
                             } else if event == "presence_state" {
                                 peers.clear();
                                 if let Some(obj) = payload.as_object() {

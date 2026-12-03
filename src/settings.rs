@@ -24,6 +24,8 @@ pub struct AppSettings {
     pub auto_check_updates: bool,
     #[serde(default = "default_max_cache_mb")]
     pub max_cache_mb: u64,
+    #[serde(default = "default_true")]
+    pub minimize_on_close: bool,
 }
 
 fn default_true() -> bool {
@@ -40,6 +42,7 @@ impl Default for AppSettings {
             playback_mode: PlaybackMode::CachedDownload,
             auto_check_updates: true,
             max_cache_mb: 500,
+            minimize_on_close: true,
         }
     }
 }

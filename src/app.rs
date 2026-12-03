@@ -191,6 +191,7 @@ pub struct SyncYtmApp {
     rx_update: crossbeam_channel::Receiver<UpdateStatus>,
     resolve_started_at: Option<Instant>,
     last_discord_snapshot: Option<DiscordSnapshot>,
+    allow_close: bool,
 }
 
 impl SyncYtmApp {
@@ -321,6 +322,7 @@ impl SyncYtmApp {
             rx_update,
             resolve_started_at: None,
             last_discord_snapshot: None,
+            allow_close: false,
         };
 
         if app.user_session.is_some() {
@@ -878,12 +880,17 @@ impl SyncYtmApp {
                 self.is_importing = false;
                 match res {
                     Ok(videos) => {
+                        let count = videos.len();
                         for v in &videos {
                             self.queue.push(v.clone());
                         }
                         if let Some(ref rt) = self.realtime {
                             rt.send(SyncData::QueueAddBatch { videos });
                         }
+                        self.sync_status_toast = Some((
+                            format!("✓ Imported {} track(s) to queue", count),
+                            Instant::now(),
+                        ));
                     }
                     Err(e) => {
                         self.sync_status_toast =
@@ -1479,6 +1486,14 @@ fn format_duration(sec: f64) -> String {
 
 impl eframe::App for SyncYtmApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.allow_close
+            && self.settings.minimize_on_close
+            && ctx.input(|i| i.viewport().close_requested())
+        {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
         ctx.request_repaint_after(Duration::from_millis(100));
 
         self.poll_async_tasks();
@@ -2031,6 +2046,7 @@ impl SyncYtmApp {
         self.prefetch_cache.clear();
         self.prefetching_id = None;
         self.screen = Screen::Lobby;
+        self.sync_status_toast = Some(("Left room".to_string(), Instant::now()));
         self.load_public_rooms();
     }
 
@@ -2063,9 +2079,11 @@ impl SyncYtmApp {
         let initial_progress = room.progress.unwrap_or(0.0);
         let rt = RealtimeClient::new(room.id.clone(), u.clone());
         self.realtime = Some(rt);
+        let room_name = room.name.clone();
         self.current_room = Some(room);
         self.update_host_status();
         self.screen = Screen::Room;
+        self.sync_status_toast = Some((format!("✓ Joined room: {}", room_name), Instant::now()));
         self.chat_messages.clear();
         self.song_requests.clear();
         self.seeking_pos = None;
@@ -2160,6 +2178,7 @@ impl SyncYtmApp {
                         RichText::new("🔗 Copy Link").size(12.0).color(INFO)
                     ).fill(Color32::TRANSPARENT)).clicked() {
                         ui.output_mut(|o| o.copied_text = link);
+                        self.sync_status_toast = Some(("✓ Room link copied to clipboard!".to_string(), Instant::now()));
                     }
                 }
             });
@@ -2196,12 +2215,12 @@ impl SyncYtmApp {
             .rounding(4.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Larger 16:9 thumbnail on the left
+                    // Larger 1:1 album cover thumbnail on the left
                     let thumb_url = self
                         .current_video
                         .as_ref()
                         .and_then(|v| resolve_thumbnail_url(&v.id, v.thumbnail.as_deref()));
-                    self.draw_thumbnail(ui, thumb_url.as_deref(), Vec2::new(128.0, 72.0));
+                    self.draw_thumbnail(ui, thumb_url.as_deref(), Vec2::new(100.0, 100.0));
                     ui.add_space(10.0);
 
                     // Right column: Title/Controls on top, full-width aligned playback head on bottom
@@ -2390,12 +2409,15 @@ impl SyncYtmApp {
                     if let Some(req) = req_to_accept {
                         self.song_requests.retain(|r| r.id != req.id);
                         self.queue.push(req.video.clone());
+                        let title = req.video.title.clone();
                         if let Some(ref rt) = self.realtime {
                             rt.send(SyncData::QueueAdd { video: req.video });
                         }
+                        self.sync_status_toast = Some((format!("✓ Approved request: {}", title), Instant::now()));
                     }
                     if let Some(id) = req_to_decline {
                         self.song_requests.retain(|r| r.id != id);
+                        self.sync_status_toast = Some(("Declined song request".to_string(), Instant::now()));
                     }
                 });
             ui.add_space(6.0);
@@ -2414,6 +2436,7 @@ impl SyncYtmApp {
                         if let Some(ref rt) = self.realtime {
                             rt.send(SyncData::QueueClear);
                         }
+                        self.sync_status_toast = Some(("Queue cleared".to_string(), Instant::now()));
                     }
                 if self.has_controls() {
                     let inf_label = if self.is_fetching_infinite {
@@ -2518,10 +2541,17 @@ impl SyncYtmApp {
             self.play_video_local_and_broadcast(song);
         }
         if let Some(id) = item_to_remove {
+            let removed_title = self
+                .queue
+                .iter()
+                .find(|s| s.id == id)
+                .map(|s| s.title.clone())
+                .unwrap_or_else(|| "Track".to_string());
             self.queue.retain(|s| s.id != id);
             if let Some(ref rt) = self.realtime {
                 rt.send(SyncData::QueueRemove { item_id: id });
             }
+            self.sync_status_toast = Some((format!("Removed from queue: {}", removed_title), Instant::now()));
         }
     }
 
@@ -2625,14 +2655,16 @@ impl SyncYtmApp {
 
         if let Some(v) = video_to_queue {
             self.queue.push(v.clone());
+            let title = v.title.clone();
             if let Some(ref rt) = self.realtime {
                 rt.send(SyncData::QueueAdd { video: v });
             }
+            self.sync_status_toast = Some((format!("✓ Added to queue: {}", title), Instant::now()));
         }
         if let Some(v) = video_to_request {
             if let Some(ref rt) = self.realtime {
                 rt.send(SyncData::RequestSong { video: v.clone() });
-                self.sync_status_toast = Some((format!("Requested: {}", v.title), Instant::now()));
+                self.sync_status_toast = Some((format!("✓ Requested: {}", v.title), Instant::now()));
             }
         }
     }
@@ -2775,14 +2807,24 @@ impl SyncYtmApp {
 
     fn draw_thumbnail(&mut self, ui: &mut egui::Ui, url: Option<&str>, size: Vec2) {
         let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-        let tex_id = url.and_then(|u| self.thumbnails.get_or_fetch(u));
-        if let Some(id) = tex_id {
-            ui.painter().image(
-                id,
-                rect,
-                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                Color32::WHITE,
-            );
+        let tex_info = url.and_then(|u| self.thumbnails.get_or_fetch(u));
+        if let Some((id, [tw, th])) = tex_info {
+            let uv = if tw > 0 && th > 0 && size.y > 0.0 {
+                let tex_aspect = tw as f32 / th as f32;
+                let box_aspect = size.x / size.y;
+                if tex_aspect > box_aspect {
+                    let w = box_aspect / tex_aspect;
+                    let pad = (1.0 - w) * 0.5;
+                    egui::Rect::from_min_max(egui::pos2(pad, 0.0), egui::pos2(1.0 - pad, 1.0))
+                } else {
+                    let h = tex_aspect / box_aspect;
+                    let pad = (1.0 - h) * 0.5;
+                    egui::Rect::from_min_max(egui::pos2(0.0, pad), egui::pos2(1.0, 1.0 - pad))
+                }
+            } else {
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0))
+            };
+            ui.painter().image(id, rect, uv, Color32::WHITE);
             ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0_f32, BORDER));
         } else {
             ui.painter().rect_filled(rect, 4.0, BG_BASE);
@@ -3010,6 +3052,39 @@ impl SyncYtmApp {
                             crate::settings::enforce_cache_limit(mb);
                         }
                     }
+                });
+
+                ui.add_space(8.0);
+                ui.add(egui::Separator::default());
+                ui.add_space(6.0);
+
+                // Window & Close Behavior section
+                ui.label(RichText::new("Window Behavior").strong().size(13.5).color(TEXT_PRIMARY));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .checkbox(
+                            &mut self.settings.minimize_on_close,
+                            "Minimize to taskbar when clicking Close (X)",
+                        )
+                        .changed()
+                    {
+                        settings_changed = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("⏻ Quit App").size(11.5).color(Color32::WHITE),
+                                )
+                                .fill(ACCENT),
+                            )
+                            .clicked()
+                        {
+                            self.allow_close = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                    });
                 });
 
                 ui.add_space(8.0);

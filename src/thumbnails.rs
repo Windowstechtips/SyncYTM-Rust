@@ -56,15 +56,15 @@ impl ThumbnailCache {
         }
     }
 
-    /// Returns a TextureId if the thumbnail is already loaded, or kicks off an async fetch.
-    pub fn get_or_fetch(&mut self, url: &str) -> Option<egui::TextureId> {
+    /// Returns `(TextureId, [width, height])` if loaded, or kicks off an async fetch.
+    pub fn get_or_fetch(&mut self, url: &str) -> Option<(egui::TextureId, [usize; 2])> {
         let key = url.trim();
         if key.is_empty() {
             return None;
         }
 
         match self.entries.get(key) {
-            Some(ThumbEntry::Loaded(tex)) => return Some(tex.id()),
+            Some(ThumbEntry::Loaded(tex)) => return Some((tex.id(), tex.size())),
             Some(ThumbEntry::Loading) | Some(ThumbEntry::Failed) => return None,
             None => {}
         }
