@@ -1,7 +1,7 @@
 use crate::audio::{AudioController, AudioEngine};
 use crate::discord::DiscordManager;
 use crate::models::{ChatMessage, PeerInfo, Room, RoomStatePayload, SyncData, UserSession, VideoItem};
-use crate::realtime::{RealtimeClient, RealtimeEvent};
+use crate::realtime::{GlobalPresenceClient, RealtimeClient, RealtimeEvent};
 use crate::settings::{load_settings, save_settings, AppSettings, PlaybackMode};
 use crate::supabase::SupabaseService;
 use crate::thumbnails::{resolve_thumbnail_url, ThumbnailCache};
@@ -193,6 +193,8 @@ pub struct SyncYtmApp {
     resolve_started_at: Option<Instant>,
     last_discord_snapshot: Option<DiscordSnapshot>,
     allow_close: bool,
+    global_presence: GlobalPresenceClient,
+    room_counts: HashMap<String, usize>,
 }
 
 impl SyncYtmApp {
@@ -325,6 +327,8 @@ impl SyncYtmApp {
             resolve_started_at: None,
             last_discord_snapshot: None,
             allow_close: false,
+            global_presence: GlobalPresenceClient::new(),
+            room_counts: HashMap::new(),
         };
 
         if app.user_session.is_some() {
@@ -985,6 +989,11 @@ impl SyncYtmApp {
                 self.update_banner_dismissed = false;
             }
             self.update_status = status;
+        }
+
+        // 7c. Live global room listener counts
+        if let Some(counts) = self.global_presence.try_recv() {
+            self.room_counts = counts;
         }
 
         // 8. Infinite Queue recommendation task
@@ -1811,7 +1820,16 @@ impl SyncYtmApp {
 
         let user_id = self.user_session.as_ref().map(|u| u.id.clone()).unwrap_or_default();
         let my_rooms: Vec<Room> = self.rooms_list.iter().filter(|r| r.host_id == user_id).cloned().collect();
-        let other_rooms: Vec<Room> = self.rooms_list.iter().filter(|r| r.host_id != user_id).cloned().collect();
+        let other_rooms: Vec<Room> = self
+            .rooms_list
+            .iter()
+            .filter(|r| {
+                r.host_id != user_id
+                    && !r.is_private
+                    && self.room_counts.get(&r.id).copied().unwrap_or(0) > 0
+            })
+            .cloned()
+            .collect();
 
         // Two columns (60/40 split with right padding so boxes don't touch window edge)
         let total_w = ui.available_width() - 10.0;
@@ -1866,7 +1884,16 @@ impl SyncYtmApp {
                                                     ui.label(RichText::new("🔒").size(11.0).color(TEXT_MUTED));
                                                 }
                                             });
-                                            ui.label(RichText::new(format!("{} listeners", r.listeners())).size(11.0).color(TEXT_MUTED));
+                                            let live_count = self.room_counts.get(&r.id).copied().unwrap_or(0);
+                                            if live_count > 0 {
+                                                ui.label(
+                                                    RichText::new(format!("● {} listening", live_count))
+                                                        .size(11.0)
+                                                        .color(SUCCESS),
+                                                );
+                                            } else {
+                                                ui.label(RichText::new("0 listeners").size(11.0).color(TEXT_MUTED));
+                                            }
                                         });
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             if ui.add(egui::Button::new(
@@ -1890,25 +1917,25 @@ impl SyncYtmApp {
                     ui.add_space(4.0);
 
                     if other_rooms.is_empty() && !self.lobby_loading {
-                        ui.label(RichText::new("No other rooms found.").color(TEXT_MUTED).size(12.0));
+                        ui.label(RichText::new("No active public rooms right now.").color(TEXT_MUTED).size(12.0));
                     } else {
                         for r in &other_rooms {
                             let rc = r.clone();
+                            let live_count = self.room_counts.get(&r.id).copied().unwrap_or(0);
                             egui::Frame::none()
-                                .fill(BG_CARD)
-                                .stroke(Stroke::new(1.0_f32, BORDER))
+                                .fill(Color32::from_rgb(18, 30, 24))
+                                .stroke(Stroke::new(1.0_f32, Color32::from_rgb(42, 105, 72)))
                                 .inner_margin(Margin::same(10.0))
                                 .rounding(4.0)
                                 .show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         ui.vertical(|ui| {
-                                            ui.horizontal(|ui| {
-                                                ui.label(RichText::new(&r.name).strong().size(14.0).color(TEXT_PRIMARY));
-                                                if r.is_private {
-                                                    ui.label(RichText::new("🔒").size(11.0).color(TEXT_MUTED));
-                                                }
-                                            });
-                                            ui.label(RichText::new(format!("{} listeners", r.listeners())).size(11.0).color(TEXT_MUTED));
+                                            ui.label(RichText::new(&r.name).strong().size(14.0).color(TEXT_PRIMARY));
+                                            ui.label(
+                                                RichText::new(format!("● {} listening", live_count))
+                                                    .size(11.0)
+                                                    .color(SUCCESS),
+                                            );
                                         });
                                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                             if ui.button(RichText::new("Join").size(12.0).color(TEXT_PRIMARY)).clicked() {

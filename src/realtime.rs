@@ -477,3 +477,180 @@ impl Drop for RealtimeClient {
         self.close();
     }
 }
+
+/// Subscribes to `realtime:public:rooms_global` to receive live listener counts per room_id.
+pub struct GlobalPresenceClient {
+    rx_counts: crossbeam_channel::Receiver<HashMap<String, usize>>,
+    is_running: Arc<std::sync::atomic::AtomicBool>,
+    abort_handle: tokio::task::AbortHandle,
+}
+
+impl GlobalPresenceClient {
+    pub fn new() -> Self {
+        let (tx_counts, rx_counts) = crossbeam_channel::unbounded();
+        let is_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let is_run_clone = is_running.clone();
+
+        let handle = tokio::spawn(async move {
+            Self::run_loop(tx_counts, is_run_clone).await;
+        });
+
+        Self {
+            rx_counts,
+            is_running,
+            abort_handle: handle.abort_handle(),
+        }
+    }
+
+    pub fn try_recv(&self) -> Option<HashMap<String, usize>> {
+        let mut latest = None;
+        while let Ok(c) = self.rx_counts.try_recv() {
+            latest = Some(c);
+        }
+        latest
+    }
+
+    #[allow(dead_code)]
+    pub fn close(&self) {
+        self.is_running.store(false, Ordering::Relaxed);
+        self.abort_handle.abort();
+    }
+
+    async fn run_loop(
+        tx_counts: crossbeam_channel::Sender<HashMap<String, usize>>,
+        is_running: Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let ws_url = format!(
+            "{}/realtime/v1/websocket?apikey={}&vsn=1.0.0",
+            SUPABASE_URL.replace("https://", "wss://"),
+            SUPABASE_ANON_KEY
+        );
+        let global_topic = "realtime:public:rooms_global";
+        let ref_counter = AtomicU64::new(2);
+
+        while is_running.load(Ordering::Relaxed) {
+            let Ok((mut ws_stream, _)) = connect_async(&ws_url).await else {
+                if !is_running.load(Ordering::Relaxed) {
+                    break;
+                }
+                sleep(Duration::from_secs(3)).await;
+                continue;
+            };
+
+            let join_msg = json!({
+                "topic": global_topic,
+                "event": "phx_join",
+                "payload": {
+                    "config": {
+                        "broadcast": { "self": false, "ack": false },
+                        "presence": { "enabled": true },
+                        "postgres_changes": [],
+                        "private": false
+                    }
+                },
+                "ref": "1",
+                "join_ref": "1"
+            });
+
+            if ws_stream.send(Message::Text(join_msg.to_string())).await.is_err() {
+                sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+
+            let mut presences: HashMap<String, String> = HashMap::new();
+            let mut heartbeat_timer = tokio::time::interval(Duration::from_secs(25));
+
+            loop {
+                tokio::select! {
+                    _ = heartbeat_timer.tick() => {
+                        if !is_running.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let cur_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
+                        let hb = json!({
+                            "topic": "phoenix",
+                            "event": "heartbeat",
+                            "payload": {},
+                            "ref": cur_ref.to_string()
+                        });
+                        if ws_stream.send(Message::Text(hb.to_string())).await.is_err() {
+                            break;
+                        }
+                    }
+
+                    msg = ws_stream.next() => {
+                        let Some(msg) = msg else { break; };
+                        let msg = match msg {
+                            Ok(Message::Text(t)) => t,
+                            Ok(Message::Ping(p)) => {
+                                let _ = ws_stream.send(Message::Pong(p)).await;
+                                continue;
+                            }
+                            Ok(Message::Close(_)) | Err(_) => break,
+                            _ => continue,
+                        };
+
+                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
+                            let event = v["event"].as_str().unwrap_or("");
+                            let payload = &v["payload"];
+
+                            if event == "presence_state" {
+                                presences.clear();
+                                if let Some(obj) = payload.as_object() {
+                                    parse_global_presences(&mut presences, obj);
+                                }
+                                let _ = tx_counts.send(count_by_room(&presences));
+                            } else if event == "presence_diff" {
+                                if let Some(joins) = payload["joins"].as_object() {
+                                    parse_global_presences(&mut presences, joins);
+                                }
+                                if let Some(leaves) = payload["leaves"].as_object() {
+                                    for key in leaves.keys() {
+                                        presences.remove(key);
+                                    }
+                                }
+                                let _ = tx_counts.send(count_by_room(&presences));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if !is_running.load(Ordering::Relaxed) {
+                break;
+            }
+            sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+fn parse_global_presences(
+    presences: &mut HashMap<String, String>,
+    entries: &serde_json::Map<String, serde_json::Value>,
+) {
+    for (key, val) in entries {
+        let metas = if let Some(arr) = val["metas"].as_array() {
+            arr
+        } else if let Some(arr) = val.as_array() {
+            arr
+        } else {
+            continue;
+        };
+        for m in metas {
+            if let Some(room_id) = m["room_id"].as_str() {
+                if !room_id.is_empty() {
+                    presences.insert(key.clone(), room_id.to_string());
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn count_by_room(presences: &HashMap<String, String>) -> HashMap<String, usize> {
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for room_id in presences.values() {
+        *counts.entry(room_id.clone()).or_insert(0) += 1;
+    }
+    counts
+}
