@@ -78,7 +78,7 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+(?:\.\d+)?)') { $Matches[1] } else { "1.4.0" }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+(?:\.\d+)?)') { $Matches[1] } else { "1.4.1" }
           & $iscc "/DMyAppVersion=$ver" "installer\syncytm.iss"
 
       - name: Package binary (Unix)

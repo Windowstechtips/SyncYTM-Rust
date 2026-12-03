@@ -9,7 +9,7 @@
 
 <br>
 
-# SyncYTM in React
+# SyncYTM
 
 **Listen to YouTube Music together in sync.**
 

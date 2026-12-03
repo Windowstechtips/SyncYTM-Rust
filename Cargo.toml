@@ -1,6 +1,6 @@
 [package]
 name = "syncytm-native"
-version = "1.4.0"
+version = "1.4.1"
 edition = "2021"
 
 [dependencies]
@@ -33,3 +33,6 @@ html-escape = "0.2"
 urlencoding = "2.1"
 flate2 = "1.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+
+[build-dependencies]
+winresource = "0.1"

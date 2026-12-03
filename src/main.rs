@@ -117,6 +117,18 @@ fn configure_visuals(ctx: &egui::Context) {
     ctx.set_style(style);
 }
 
+fn load_app_icon() -> Option<egui::IconData> {
+    let bytes = include_bytes!("../assets/icon.png");
+    let img = image::load_from_memory(bytes).ok()?;
+    let rgba = img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Some(egui::IconData {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
+}
+
 fn main() -> eframe::Result<()> {
     updater::cleanup_old_exe();
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -125,13 +137,18 @@ fn main() -> eframe::Result<()> {
         .expect("Failed to initialize Tokio runtime");
     let _enter = rt.enter();
 
+    let mut viewport = eframe::egui::ViewportBuilder::default()
+        .with_inner_size([980.0, 680.0])
+        .with_min_inner_size([720.0, 520.0])
+        .with_resizable(true)
+        .with_maximize_button(true)
+        .with_title("SyncYTM - Native Audio Client");
+    if let Some(icon) = load_app_icon() {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let native_options = eframe::NativeOptions {
-        viewport: eframe::egui::ViewportBuilder::default()
-            .with_inner_size([980.0, 680.0])
-            .with_min_inner_size([720.0, 520.0])
-            .with_resizable(true)
-            .with_maximize_button(true)
-            .with_title("SyncYTM - Native Audio Client"),
+        viewport,
         ..Default::default()
     };
 
