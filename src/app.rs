@@ -501,7 +501,10 @@ impl SyncYtmApp {
             duration_sec: duration_i64,
         };
 
-        let should_send = if force {
+        let should_send = if force
+            || !self.discord.is_connected()
+            || self.last_discord_update.elapsed() >= Duration::from_secs(10)
+        {
             true
         } else if let Some(ref prev) = self.last_discord_snapshot {
             prev.room_id != snapshot.room_id
@@ -2094,6 +2097,7 @@ impl SyncYtmApp {
             let is_play = self.is_playing;
             self.spawn_track_resolve(v, initial_progress, is_play);
         }
+        self.sync_discord_presence(true);
     }
 
     fn ui_room(&mut self, ui: &mut egui::Ui) {

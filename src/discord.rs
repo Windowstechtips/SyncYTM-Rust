@@ -1,6 +1,8 @@
 use crate::config::DISCORD_APP_ID;
 use discord_rich_presence::activity::{Activity, Assets, Button, Timestamps};
 use discord_rich_presence::{DiscordIpc, DiscordIpcClient};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -23,6 +25,7 @@ enum DiscordCommand {
 
 pub struct DiscordManager {
     tx: crossbeam_channel::Sender<DiscordCommand>,
+    connected: Arc<AtomicBool>,
 }
 
 fn get_app_id() -> String {
@@ -64,6 +67,8 @@ pub fn sanitize_str(text: &str, fallback: &str, max_len: usize) -> String {
 impl DiscordManager {
     pub fn new() -> Self {
         let (tx, rx) = crossbeam_channel::unbounded::<DiscordCommand>();
+        let connected = Arc::new(AtomicBool::new(false));
+        let connected_clone = connected.clone();
 
         // Spawn dedicated background thread for Discord IPC so UI NEVER blocks
         thread::spawn(move || {
@@ -100,6 +105,7 @@ impl DiscordManager {
                                             app_id
                                         );
                                         client = Some(c);
+                                        connected_clone.store(true, Ordering::Relaxed);
                                     }
                                     Err(_e) => {
                                         crate::log_debug!("[Discord] Connect failed: {:?}", _e);
@@ -185,6 +191,7 @@ impl DiscordManager {
                             );
                             let _ = c.close();
                             client = None;
+                            connected_clone.store(false, Ordering::Relaxed);
                             last_connect_attempt = Instant::now();
                         }
                     }
@@ -192,7 +199,11 @@ impl DiscordManager {
             }
         });
 
-        Self { tx }
+        Self { tx, connected }
+    }
+
+    pub fn is_connected(&self) -> bool {
+        self.connected.load(Ordering::Relaxed)
     }
 
     #[allow(clippy::too_many_arguments)]
