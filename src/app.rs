@@ -5,6 +5,7 @@ use crate::realtime::{GlobalPresenceClient, RealtimeClient, RealtimeEvent};
 use crate::settings::{load_settings, save_settings, AppSettings, PlaybackMode};
 use crate::supabase::SupabaseService;
 use crate::thumbnails::{resolve_thumbnail_url, ThumbnailCache};
+use crate::tray::{TrayCommand, TrayManager};
 use crate::updater::{self, UpdateStatus};
 use crate::youtube::YoutubeService;
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
@@ -193,12 +194,13 @@ pub struct SyncYtmApp {
     resolve_started_at: Option<Instant>,
     last_discord_snapshot: Option<DiscordSnapshot>,
     allow_close: bool,
+    tray: TrayManager,
     global_presence: GlobalPresenceClient,
     room_counts: HashMap<String, usize>,
 }
 
 impl SyncYtmApp {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context) -> Self {
         let (need_ytdlp, need_ffmpeg) = crate::deps::check_missing();
         let (deps_status, rx_deps) = if need_ytdlp || need_ffmpeg {
             let (tx, rx) = crossbeam_channel::unbounded();
@@ -220,6 +222,8 @@ impl SyncYtmApp {
         let (tx_prefetch, rx_prefetch) = crossbeam_channel::unbounded();
         let (tx_update, rx_update) = crossbeam_channel::unbounded();
         let settings = load_settings();
+        audio.set_volume(settings.volume.clamp(0.0, 1.0));
+        let tray = TrayManager::new(ctx);
 
         if settings.auto_check_updates {
             let tx_u = tx_update.clone();
@@ -327,6 +331,7 @@ impl SyncYtmApp {
             resolve_started_at: None,
             last_discord_snapshot: None,
             allow_close: false,
+            tray,
             global_presence: GlobalPresenceClient::new(),
             room_counts: HashMap::new(),
         };
@@ -1514,12 +1519,27 @@ fn format_duration(sec: f64) -> String {
 
 impl eframe::App for SyncYtmApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        while let Some(cmd) = self.tray.try_recv() {
+            match cmd {
+                TrayCommand::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayCommand::Quit => {
+                    self.allow_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
         if !self.allow_close
             && self.settings.minimize_on_close
             && ctx.input(|i| i.viewport().close_requested())
         {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
         }
 
         ctx.request_repaint_after(Duration::from_millis(100));
@@ -2283,15 +2303,20 @@ impl SyncYtmApp {
 
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 let mut vol = self.audio.get_volume() * 100.0;
-                                ui.scope(|ui| {
-                                    ui.spacing_mut().slider_width = 75.0;
-                                    if ui
-                                        .add(egui::Slider::new(&mut vol, 0.0_f32..=100.0_f32).text("").show_value(false))
-                                        .changed()
-                                    {
-                                        self.audio.set_volume(vol / 100.0);
-                                    }
-                                });
+                                let vol_resp = ui
+                                    .scope(|ui| {
+                                        ui.spacing_mut().slider_width = 75.0;
+                                        ui.add(egui::Slider::new(&mut vol, 0.0_f32..=100.0_f32).text("").show_value(false))
+                                    })
+                                    .inner;
+                                if vol_resp.changed() {
+                                    let clamped = (vol / 100.0).clamp(0.0, 1.0);
+                                    self.audio.set_volume(clamped);
+                                    self.settings.volume = clamped;
+                                }
+                                if vol_resp.drag_stopped() || (vol_resp.changed() && !vol_resp.dragged()) {
+                                    save_settings(&self.settings);
+                                }
                                 ui.label(RichText::new("Vol").size(11.0).color(TEXT_MUTED));
 
                                 let can_control = self.has_controls();
@@ -3113,7 +3138,7 @@ impl SyncYtmApp {
                     if ui
                         .checkbox(
                             &mut self.settings.minimize_on_close,
-                            "Minimize to taskbar when clicking Close (X)",
+                            "Minimize to system tray when clicking Close (X)",
                         )
                         .changed()
                     {

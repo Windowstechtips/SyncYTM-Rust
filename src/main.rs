@@ -20,6 +20,7 @@ mod realtime;
 mod settings;
 mod supabase;
 mod thumbnails;
+mod tray;
 mod updater;
 mod youtube;
 
@@ -158,7 +159,7 @@ fn main() -> eframe::Result<()> {
         Box::new(|cc| {
             configure_fonts(&cc.egui_ctx);
             configure_visuals(&cc.egui_ctx);
-            let app = SyncYtmApp::new();
+            let app = SyncYtmApp::new(&cc.egui_ctx);
             Ok(Box::new(app))
         }),
     )

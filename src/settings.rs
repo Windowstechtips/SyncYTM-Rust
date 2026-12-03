@@ -26,6 +26,8 @@ pub struct AppSettings {
     pub max_cache_mb: u64,
     #[serde(default = "default_true")]
     pub minimize_on_close: bool,
+    #[serde(default = "default_volume")]
+    pub volume: f32,
 }
 
 fn default_true() -> bool {
@@ -36,6 +38,10 @@ fn default_max_cache_mb() -> u64 {
     500
 }
 
+fn default_volume() -> f32 {
+    1.0
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -43,6 +49,7 @@ impl Default for AppSettings {
             auto_check_updates: true,
             max_cache_mb: 500,
             minimize_on_close: true,
+            volume: 1.0,
         }
     }
 }
