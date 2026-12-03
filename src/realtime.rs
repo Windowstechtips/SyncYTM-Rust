@@ -18,7 +18,7 @@ pub enum RealtimeEvent {
         sender_id: String,
         sender_email: String,
         sender_name: String,
-        data: SyncData,
+        data: Box<SyncData>,
     },
     PeersUpdated(Vec<PeerInfo>),
 }
@@ -154,7 +154,7 @@ impl RealtimeClient {
             let mut peers: HashMap<String, PeerInfo> = HashMap::new();
 
             let mut heartbeat_timer = tokio::time::interval(Duration::from_secs(20));
-            let mut poll_outgoing_timer = tokio::time::interval(Duration::from_millis(50));
+            let mut poll_outgoing_timer = tokio::time::interval(Duration::from_millis(5));
 
             loop {
                 tokio::select! {
@@ -294,7 +294,7 @@ impl RealtimeClient {
                                         sender_id: sender.to_string(),
                                         sender_email,
                                         sender_name,
-                                        data,
+                                        data: Box::new(data),
                                     });
                                 }
                             } else if event == "phx_reply" && v["ref"] == "1" {
@@ -318,69 +318,13 @@ impl RealtimeClient {
                             } else if event == "presence_state" {
                                 peers.clear();
                                 if let Some(obj) = payload.as_object() {
-                                    for (peer_id, presences) in obj {
-                                        if peer_id == &user.id {
-                                            continue;
-                                        }
-                                        let metas = if let Some(arr) = presences["metas"].as_array() {
-                                            arr
-                                        } else if let Some(arr) = presences.as_array() {
-                                            arr
-                                        } else {
-                                            continue;
-                                        };
-                                        for p in metas {
-                                            let email = p["user_email"]
-                                                .as_str()
-                                                .or_else(|| p["userEmail"].as_str())
-                                                .unwrap_or("User")
-                                                .to_string();
-                                            let username = p["username"]
-                                                .as_str()
-                                                .or_else(|| p["userName"].as_str())
-                                                .unwrap_or(&email)
-                                                .to_string();
-                                            peers.insert(peer_id.clone(), PeerInfo {
-                                                peer_id: peer_id.clone(),
-                                                user_email: email,
-                                                username,
-                                            });
-                                        }
-                                    }
+                                    insert_presence_entries(&mut peers, obj, &user.id);
                                 }
                                 eprintln!("[Realtime] Presence state parsed: {} connected peers", peers.len());
                                 let _ = tx_in.send(RealtimeEvent::PeersUpdated(peers.values().cloned().collect()));
                             } else if event == "presence_diff" {
                                 if let Some(joins) = payload["joins"].as_object() {
-                                    for (peer_id, presences) in joins {
-                                        if peer_id == &user.id {
-                                            continue;
-                                        }
-                                        let metas = if let Some(arr) = presences["metas"].as_array() {
-                                            arr
-                                        } else if let Some(arr) = presences.as_array() {
-                                            arr
-                                        } else {
-                                            continue;
-                                        };
-                                        for p in metas {
-                                            let email = p["user_email"]
-                                                .as_str()
-                                                .or_else(|| p["userEmail"].as_str())
-                                                .unwrap_or("User")
-                                                .to_string();
-                                            let username = p["username"]
-                                                .as_str()
-                                                .or_else(|| p["userName"].as_str())
-                                                .unwrap_or(&email)
-                                                .to_string();
-                                            peers.insert(peer_id.clone(), PeerInfo {
-                                                peer_id: peer_id.clone(),
-                                                user_email: email,
-                                                username,
-                                            });
-                                        }
-                                    }
+                                    insert_presence_entries(&mut peers, joins, &user.id);
                                 }
                                 if let Some(leaves) = payload["leaves"].as_object() {
                                     for peer_id in leaves.keys() {
@@ -401,6 +345,45 @@ impl RealtimeClient {
                 break;
             }
             sleep(Duration::from_secs(2)).await;
+        }
+    }
+}
+
+fn insert_presence_entries(
+    peers: &mut HashMap<String, PeerInfo>,
+    entries: &serde_json::Map<String, serde_json::Value>,
+    self_user_id: &str,
+) {
+    for (peer_id, presences) in entries {
+        if peer_id == self_user_id {
+            continue;
+        }
+        let metas = if let Some(arr) = presences["metas"].as_array() {
+            arr
+        } else if let Some(arr) = presences.as_array() {
+            arr
+        } else {
+            continue;
+        };
+        for p in metas {
+            let email = p["user_email"]
+                .as_str()
+                .or_else(|| p["userEmail"].as_str())
+                .unwrap_or("User")
+                .to_string();
+            let username = p["username"]
+                .as_str()
+                .or_else(|| p["userName"].as_str())
+                .unwrap_or(&email)
+                .to_string();
+            peers.insert(
+                peer_id.clone(),
+                PeerInfo {
+                    peer_id: peer_id.clone(),
+                    user_email: email,
+                    username,
+                },
+            );
         }
     }
 }

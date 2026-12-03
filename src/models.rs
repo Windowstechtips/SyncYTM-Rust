@@ -23,6 +23,8 @@ pub struct VideoItem {
     pub queue_item_id: Option<String>,
     #[serde(rename = "durationSec", alias = "duration_sec", alias = "duration", default)]
     pub duration_sec: Option<f64>,
+    #[serde(rename = "addedByInfinite", alias = "added_by_infinite", default)]
+    pub added_by_infinite: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +48,8 @@ pub struct Room {
     pub active_listeners: Option<i32>,
     #[serde(default, alias = "remoteUsers", alias = "remote_users", deserialize_with = "deserialize_null_default")]
     pub remote_users: Vec<String>,
+    #[serde(default, alias = "infiniteQueue", alias = "infinite_queue")]
+    pub infinite_queue: bool,
 }
 
 impl Room {
@@ -89,6 +93,8 @@ pub struct RoomStatePayload {
     pub queue: Option<Vec<VideoItem>>,
     #[serde(rename = "currentVideo", default)]
     pub current_video: Option<VideoItem>,
+    #[serde(rename = "infiniteQueue", default)]
+    pub infinite_queue: Option<bool>,
     #[serde(default)]
     pub time: f64,
 }
@@ -145,6 +151,10 @@ pub enum SyncData {
     },
     #[serde(rename = "queue-clear")]
     QueueClear,
+    #[serde(rename = "infinite-queue-toggle")]
+    InfiniteQueueToggle {
+        enabled: bool,
+    },
     #[serde(rename = "request-song")]
     RequestSong {
         video: VideoItem,

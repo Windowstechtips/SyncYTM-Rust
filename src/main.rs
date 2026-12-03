@@ -17,7 +17,10 @@ mod deps;
 mod discord;
 mod models;
 mod realtime;
+mod settings;
 mod supabase;
+mod thumbnails;
+mod updater;
 mod youtube;
 
 use app::SyncYtmApp;
@@ -115,6 +118,7 @@ fn configure_visuals(ctx: &egui::Context) {
 }
 
 fn main() -> eframe::Result<()> {
+    updater::cleanup_old_exe();
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

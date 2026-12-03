@@ -195,6 +195,7 @@ impl DiscordManager {
         Self { tx }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_presence(
         &self,
         title: &str,

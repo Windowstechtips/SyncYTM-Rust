@@ -70,6 +70,17 @@ jobs:
           Copy-Item "target/release/${{ matrix.bin_name }}" "dist/"
           Compress-Archive -Path "dist/${{ matrix.bin_name }}" -DestinationPath "dist/syncytm-native-${{ matrix.target_name }}.zip"
 
+      - name: Build Windows Installer (Inno Setup)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup -y --no-progress
+          }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+\.\d+)') { $Matches[1] } else { "0.2.0" }
+          & $iscc "/DMyAppVersion=$ver" "installer\syncytm.iss"
+
       - name: Package binary (Unix)
         if: runner.os != 'Windows'
         run: |
@@ -81,11 +92,15 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/syncytm-native-${{ matrix.target_name }}.${{ matrix.archive_ext }}
+          files: |
+            dist/syncytm-native-${{ matrix.target_name }}.${{ matrix.archive_ext }}
+            dist/SyncYTM-Setup-*.exe
 
       - name: Upload workflow artifact (manual runs)
         if: github.event_name == 'workflow_dispatch'
         uses: actions/upload-artifact@v4
         with:
           name: syncytm-native-${{ matrix.target_name }}
-          path: dist/syncytm-native-${{ matrix.target_name }}.${{ matrix.archive_ext }}
+          path: |
+            dist/syncytm-native-${{ matrix.target_name }}.${{ matrix.archive_ext }}
+            dist/SyncYTM-Setup-*.exe

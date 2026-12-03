@@ -28,6 +28,7 @@ struct AudioState {
     samples_played: AtomicU64,
     #[allow(dead_code)]
     duration_ms: AtomicU64,
+    eof_reached: AtomicBool,
     is_finished: AtomicBool,
     generation: AtomicU64,
     flush_gen: AtomicU64,
@@ -66,6 +67,7 @@ impl AudioEngine {
             start_time_bits: AtomicU64::new(0.0_f64.to_bits()),
             samples_played: AtomicU64::new(0),
             duration_ms: AtomicU64::new(0),
+            eof_reached: AtomicBool::new(false),
             is_finished: AtomicBool::new(false),
             generation: AtomicU64::new(0),
             flush_gen: AtomicU64::new(0),
@@ -75,21 +77,20 @@ impl AudioEngine {
         });
 
         let state_clone = state.clone();
+        let mut local_flush: u64 = 0;
 
         let stream = device
             .build_output_stream(
                 &config,
                 move |data: &mut [f32], _: &cpal::OutputCallbackInfo| {
-                    static LOCAL_FLUSH: AtomicU64 = AtomicU64::new(0);
-
                     // If a seek or new song occurred, instantly drain any stale buffered audio
-                    let cur_flush = state_clone.flush_gen.load(Ordering::Relaxed);
-                    if cur_flush != LOCAL_FLUSH.load(Ordering::Relaxed) {
-                        LOCAL_FLUSH.store(cur_flush, Ordering::Relaxed);
+                    let cur_flush = state_clone.flush_gen.load(Ordering::Acquire);
+                    if cur_flush != local_flush {
+                        local_flush = cur_flush;
                         while rx.try_recv().is_ok() {}
                     }
 
-                    let playing = state_clone.is_playing.load(Ordering::Relaxed);
+                    let playing = state_clone.is_playing.load(Ordering::Acquire);
                     let vol = *state_clone.volume.lock().unwrap_or_else(|e| e.into_inner());
 
                     if !playing {
@@ -100,6 +101,7 @@ impl AudioEngine {
                     }
 
                     let mut samples_consumed = 0u64;
+                    let mut hit_empty = false;
                     for sample in data.iter_mut() {
                         match rx.try_recv() {
                             Ok(val) => {
@@ -108,6 +110,7 @@ impl AudioEngine {
                             }
                             Err(_) => {
                                 *sample = 0.0;
+                                hit_empty = true;
                             }
                         }
                     }
@@ -116,6 +119,11 @@ impl AudioEngine {
                         state_clone
                             .samples_played
                             .fetch_add(samples_consumed, Ordering::Relaxed);
+                    }
+
+                    // Mark finished only after the decoder reached EOF AND the ring buffer drained
+                    if hit_empty && state_clone.eof_reached.load(Ordering::Acquire) {
+                        state_clone.is_finished.store(true, Ordering::Release);
                     }
                 },
                 |err| eprintln!("Audio stream error: {}", err),
@@ -150,20 +158,28 @@ impl AudioEngine {
             loop {
                 thread::sleep(std::time::Duration::from_millis(10));
 
-                let cur_gen = state.generation.load(Ordering::Relaxed);
+                let cur_gen = state.generation.load(Ordering::Acquire);
                 if cur_gen == 0 || cur_gen == last_gen {
                     continue;
                 }
                 last_gen = cur_gen;
 
-                let maybe_url = state.active_url.lock().unwrap().clone();
+                let maybe_url = state
+                    .active_url
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
                 let Some(url) = maybe_url else {
                     continue;
                 };
 
                 let ffmpeg = crate::deps::find_ffmpeg().unwrap_or_else(|| PathBuf::from("ffmpeg"));
 
-                let maybe_seek = state.pending_seek_sec.lock().unwrap().take();
+                let maybe_seek = state
+                    .pending_seek_sec
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .take();
                 let is_seek = maybe_seek.is_some();
                 let start_sec = if let Some(s) = maybe_seek {
                     s
@@ -171,10 +187,12 @@ impl AudioEngine {
                     f64::from_bits(state.start_time_bits.load(Ordering::Relaxed))
                 };
 
-                // Fast-startup, smooth streaming flags:
-                // Input seeking (-ss before -i) + 64KB probesize for 300ms startup
-                let child = crate::deps::create_command(&ffmpeg)
-                    .args([
+                // Fast-startup, smooth streaming flags (HTTP-only reconnect options omitted for local cached files)
+                let is_http = url.starts_with("http://") || url.starts_with("https://");
+                let start_str = format!("{:.2}", start_sec);
+                let mut args: Vec<&str> = Vec::with_capacity(20);
+                if is_http {
+                    args.extend_from_slice(&[
                         "-probesize",
                         "65536",
                         "-analyzeduration",
@@ -185,21 +203,27 @@ impl AudioEngine {
                         "1",
                         "-reconnect_delay_max",
                         "5",
-                        "-ss",
-                        &format!("{:.2}", start_sec),
-                        "-i",
-                        &url,
-                        "-vn",
-                        "-f",
-                        "s16le",
-                        "-ac",
-                        &ch_str,
-                        "-ar",
-                        &sr_str,
-                        "-loglevel",
-                        "error",
-                        "-",
-                    ])
+                    ]);
+                }
+                args.extend_from_slice(&[
+                    "-ss",
+                    &start_str,
+                    "-i",
+                    &url,
+                    "-vn",
+                    "-f",
+                    "s16le",
+                    "-ac",
+                    &ch_str,
+                    "-ar",
+                    &sr_str,
+                    "-loglevel",
+                    "error",
+                    "-",
+                ]);
+
+                let child = crate::deps::create_command(&ffmpeg)
+                    .args(&args)
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .spawn();
@@ -221,19 +245,21 @@ impl AudioEngine {
                     }
                 };
 
-                state.is_finished.store(false, Ordering::Relaxed);
+                state.eof_reached.store(false, Ordering::Release);
+                state.is_finished.store(false, Ordering::Release);
                 let mut is_first_chunk = true;
+                let mut leftover: Option<u8> = None;
 
                 let mut buf = [0u8; 4096];
                 loop {
                     // Check if generation changed (i.e. play/seek/stop requested)
-                    if state.generation.load(Ordering::Relaxed) != cur_gen {
+                    if state.generation.load(Ordering::Acquire) != cur_gen {
                         break;
                     }
 
                     match stdout.read(&mut buf) {
                         Ok(0) => {
-                            state.is_finished.store(true, Ordering::Relaxed);
+                            state.eof_reached.store(true, Ordering::Release);
                             break;
                         }
                         Ok(n) => {
@@ -244,39 +270,38 @@ impl AudioEngine {
                                     // flush old buffer samples and snap audio clock
                                     state.start_time_bits.store(start_sec.to_bits(), Ordering::Relaxed);
                                     state.samples_played.store(0, Ordering::Relaxed);
-                                    state.flush_gen.fetch_add(1, Ordering::Relaxed);
+                                    state.flush_gen.fetch_add(1, Ordering::Release);
                                 }
                             }
 
                             let mut abort = false;
-                            for chunk in buf[..n].chunks_exact(2) {
-                                let s = i16::from_le_bytes([chunk[0], chunk[1]]);
-                                let f = (s as f32) / 32768.0;
-
+                            let send_sample = |f: f32| -> bool {
                                 let mut val = f;
                                 loop {
-                                    if state.generation.load(Ordering::Relaxed) != cur_gen {
-                                        abort = true;
-                                        break;
+                                    if state.generation.load(Ordering::Acquire) != cur_gen {
+                                        return false;
                                     }
                                     match tx.send_timeout(val, std::time::Duration::from_millis(30)) {
-                                        Ok(_) => {
-                                            break;
-                                        }
+                                        Ok(_) => return true,
                                         Err(crossbeam_channel::SendTimeoutError::Timeout(v)) => {
                                             val = v;
                                         }
                                         Err(crossbeam_channel::SendTimeoutError::Disconnected(_)) => {
-                                            abort = true;
-                                            break;
+                                            return false;
                                         }
                                     }
                                 }
-                                if abort {
-                                    break;
+                            };
+
+                            if !decode_s16le_bytes(&buf[..n], &mut leftover, |f| {
+                                if !send_sample(f) {
+                                    abort = true;
+                                    false
+                                } else {
+                                    true
                                 }
-                            }
-                            if abort {
+                            }) || abort
+                            {
                                 break;
                             }
                         }
@@ -300,22 +325,31 @@ impl AudioController {
             .start_time_bits
             .store(start_sec.to_bits(), Ordering::Relaxed);
         self.state.samples_played.store(0, Ordering::Relaxed);
-        *self.state.pending_seek_sec.lock().unwrap() = None;
-        *self.state.active_url.lock().unwrap() = Some(url.to_string());
-        self.state.is_playing.store(true, Ordering::Relaxed);
-        self.state.is_finished.store(false, Ordering::Relaxed);
+        *self.state.pending_seek_sec.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.state.active_url.lock().unwrap_or_else(|e| e.into_inner()) = Some(url.to_string());
+        self.state.eof_reached.store(false, Ordering::Release);
+        self.state.is_finished.store(false, Ordering::Release);
+        self.state.is_playing.store(true, Ordering::Release);
         // Increment flush_gen to dump any stale audio in ring buffer
-        self.state.flush_gen.fetch_add(1, Ordering::Relaxed);
+        self.state.flush_gen.fetch_add(1, Ordering::Release);
         // Increment generation to trigger feeder thread without blocking UI
-        self.state.generation.fetch_add(1, Ordering::Relaxed);
+        self.state.generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn seek(&self, target_sec: f64) {
-        let current_url = self.state.active_url.lock().unwrap().clone();
+        let current_url = self
+            .state
+            .active_url
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if current_url.is_some() {
             // Seamless seek: defer ring-buffer flush until new FFmpeg chunk arrives
-            *self.state.pending_seek_sec.lock().unwrap() = Some(target_sec);
-            self.state.generation.fetch_add(1, Ordering::Relaxed);
+            *self.state.pending_seek_sec.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(target_sec);
+            self.state.eof_reached.store(false, Ordering::Release);
+            self.state.is_finished.store(false, Ordering::Release);
+            self.state.generation.fetch_add(1, Ordering::Release);
         } else {
             self.state
                 .start_time_bits
@@ -325,36 +359,38 @@ impl AudioController {
     }
 
     pub fn pause(&self) {
-        self.state.is_playing.store(false, Ordering::Relaxed);
+        self.state.is_playing.store(false, Ordering::Release);
     }
 
     pub fn resume(&self) {
-        self.state.is_playing.store(true, Ordering::Relaxed);
+        self.state.is_playing.store(true, Ordering::Release);
     }
 
     pub fn reset_finished(&self) {
-        self.state.is_finished.store(false, Ordering::Relaxed);
+        self.state.eof_reached.store(false, Ordering::Release);
+        self.state.is_finished.store(false, Ordering::Release);
     }
 
     pub fn stop(&self) {
-        self.state.is_playing.store(false, Ordering::Relaxed);
-        self.state.is_finished.store(false, Ordering::Relaxed);
-        *self.state.active_url.lock().unwrap() = None;
-        *self.state.pending_seek_sec.lock().unwrap() = None;
+        self.state.is_playing.store(false, Ordering::Release);
+        self.state.eof_reached.store(false, Ordering::Release);
+        self.state.is_finished.store(false, Ordering::Release);
+        *self.state.active_url.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.state.pending_seek_sec.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.state
             .start_time_bits
             .store(0.0_f64.to_bits(), Ordering::Relaxed);
         self.state.samples_played.store(0, Ordering::Relaxed);
-        self.state.flush_gen.fetch_add(1, Ordering::Relaxed);
-        self.state.generation.fetch_add(1, Ordering::Relaxed);
+        self.state.flush_gen.fetch_add(1, Ordering::Release);
+        self.state.generation.fetch_add(1, Ordering::Release);
     }
 
     pub fn set_volume(&self, vol: f32) {
-        *self.state.volume.lock().unwrap() = vol.clamp(0.0, 1.0);
+        *self.state.volume.lock().unwrap_or_else(|e| e.into_inner()) = vol.clamp(0.0, 1.0);
     }
 
     pub fn get_volume(&self) -> f32 {
-        *self.state.volume.lock().unwrap()
+        *self.state.volume.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn get_time_sec(&self) -> f64 {
@@ -371,10 +407,85 @@ impl AudioController {
 
     #[allow(dead_code)]
     pub fn is_playing(&self) -> bool {
-        self.state.is_playing.load(Ordering::Relaxed)
+        self.state.is_playing.load(Ordering::Acquire)
     }
 
     pub fn is_finished(&self) -> bool {
-        self.state.is_finished.load(Ordering::Relaxed)
+        self.state.is_finished.load(Ordering::Acquire)
+    }
+}
+
+/// Decodes little-endian signed 16-bit PCM bytes into normalized `[-1.0, 1.0)` `f32` samples,
+/// preserving any trailing odd byte in `leftover` for the next read.
+fn decode_s16le_bytes<F>(bytes: &[u8], leftover: &mut Option<u8>, mut emit: F) -> bool
+where
+    F: FnMut(f32) -> bool,
+{
+    let mut idx = 0;
+    if let Some(prev) = leftover.take() {
+        if let Some(&second) = bytes.first() {
+            let s = i16::from_le_bytes([prev, second]);
+            if !emit((s as f32) / 32768.0) {
+                return false;
+            }
+            idx = 1;
+        } else {
+            *leftover = Some(prev);
+            return true;
+        }
+    }
+
+    while idx + 1 < bytes.len() {
+        let s = i16::from_le_bytes([bytes[idx], bytes[idx + 1]]);
+        if !emit((s as f32) / 32768.0) {
+            return false;
+        }
+        idx += 2;
+    }
+
+    if idx < bytes.len() {
+        *leftover = Some(bytes[idx]);
+    }
+
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_decode_s16le_preserves_odd_byte_boundary() {
+        let mut leftover = None;
+        let mut out = Vec::new();
+        let expected_samples: [i16; 3] = [1000, -2000, 16384];
+        let mut raw = Vec::new();
+        for s in expected_samples {
+            raw.extend_from_slice(&s.to_le_bytes());
+        }
+
+        // Split across odd boundaries: [3 bytes], [1 byte], [2 bytes]
+        assert!(decode_s16le_bytes(&raw[0..3], &mut leftover, |f| {
+            out.push(f);
+            true
+        }));
+        assert!(leftover.is_some());
+
+        assert!(decode_s16le_bytes(&raw[3..4], &mut leftover, |f| {
+            out.push(f);
+            true
+        }));
+        assert!(leftover.is_none());
+
+        assert!(decode_s16le_bytes(&raw[4..6], &mut leftover, |f| {
+            out.push(f);
+            true
+        }));
+        assert!(leftover.is_none());
+
+        assert_eq!(out.len(), 3);
+        for (got, exp) in out.iter().zip(expected_samples.iter()) {
+            assert!((*got - (*exp as f32 / 32768.0)).abs() < 1e-6);
+        }
     }
 }

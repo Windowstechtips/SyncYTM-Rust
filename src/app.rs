@@ -2,7 +2,10 @@ use crate::audio::{AudioController, AudioEngine};
 use crate::discord::DiscordManager;
 use crate::models::{ChatMessage, PeerInfo, Room, RoomStatePayload, SyncData, UserSession, VideoItem};
 use crate::realtime::{RealtimeClient, RealtimeEvent};
+use crate::settings::{load_settings, save_settings, AppSettings, PlaybackMode};
 use crate::supabase::SupabaseService;
+use crate::thumbnails::{resolve_thumbnail_url, ThumbnailCache};
+use crate::updater::{self, UpdateStatus};
 use crate::youtube::YoutubeService;
 use eframe::egui::{self, Color32, Margin, RichText, Stroke, Vec2};
 use std::collections::{HashMap, HashSet};
@@ -31,7 +34,23 @@ struct PendingSongRequest {
     video: VideoItem,
 }
 
-type TrackResolvedPayload = (String, f64, VideoItem, f64, bool);
+struct TrackResolved {
+    gen_id: u64,
+    url: String,
+    duration: f64,
+    video: VideoItem,
+    start_time: f64,
+    play_flag: bool,
+}
+
+#[derive(Clone, PartialEq)]
+struct DiscordSnapshot {
+    room_id: String,
+    video_id: String,
+    is_playing: bool,
+    expected_start_epoch: i64,
+    duration_sec: i64,
+}
 
 fn session_file_path() -> std::path::PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
@@ -111,6 +130,10 @@ pub struct SyncYtmApp {
     // Playback state
     current_video: Option<VideoItem>,
     queue: Vec<VideoItem>,
+    infinite_queue: bool,
+    is_fetching_infinite: bool,
+    infinite_auto_play_pending: bool,
+    infinite_excluded_ids: HashSet<String>,
     is_playing: bool,
     track_duration_sec: f64,
     last_drift_ping: Instant,
@@ -120,6 +143,8 @@ pub struct SyncYtmApp {
     resync_sent_at: Option<f64>,
     sync_status_toast: Option<(String, Instant)>,
     is_resolving_track: bool,
+    resolve_gen: u64,
+    seeking_pos: Option<f64>,
     auto_resync_at: Option<Instant>,
 
     // Search & Add state
@@ -140,8 +165,9 @@ pub struct SyncYtmApp {
     rx_room_action: Option<crossbeam_channel::Receiver<Result<Room, String>>>,
     rx_search: Option<crossbeam_channel::Receiver<Result<Vec<VideoItem>, String>>>,
     rx_import: Option<crossbeam_channel::Receiver<Result<Vec<VideoItem>, String>>>,
-    tx_track_resolved: crossbeam_channel::Sender<Result<TrackResolvedPayload, String>>,
-    rx_track_resolved: crossbeam_channel::Receiver<Result<TrackResolvedPayload, String>>,
+    rx_infinite_rec: Option<crossbeam_channel::Receiver<Result<Option<VideoItem>, String>>>,
+    tx_track_resolved: crossbeam_channel::Sender<Result<TrackResolved, (u64, String)>>,
+    rx_track_resolved: crossbeam_channel::Receiver<Result<TrackResolved, (u64, String)>>,
 
     // Prefetch cache: video_id -> (audio_url, duration_sec)
     // Pre-resolves the next song while the current one plays, eliminating startup lag.
@@ -154,6 +180,17 @@ pub struct SyncYtmApp {
     deps_status: crate::deps::DependencyStatus,
     rx_deps: Option<crossbeam_channel::Receiver<crate::deps::DependencyStatus>>,
     deps_banner_dismiss_at: Option<Instant>,
+
+    // Settings, Thumbnails, Sync latency & Auto-Updater
+    settings: AppSettings,
+    show_settings: bool,
+    thumbnails: ThumbnailCache,
+    update_status: UpdateStatus,
+    update_banner_dismissed: bool,
+    tx_update: crossbeam_channel::Sender<UpdateStatus>,
+    rx_update: crossbeam_channel::Receiver<UpdateStatus>,
+    resolve_started_at: Option<Instant>,
+    last_discord_snapshot: Option<DiscordSnapshot>,
 }
 
 impl SyncYtmApp {
@@ -177,6 +214,15 @@ impl SyncYtmApp {
         let discord = Arc::new(DiscordManager::new());
         let (tx_track_resolved, rx_track_resolved) = crossbeam_channel::unbounded();
         let (tx_prefetch, rx_prefetch) = crossbeam_channel::unbounded();
+        let (tx_update, rx_update) = crossbeam_channel::unbounded();
+        let settings = load_settings();
+
+        if settings.auto_check_updates {
+            let tx_u = tx_update.clone();
+            tokio::spawn(async move {
+                updater::check_for_updates(tx_u).await;
+            });
+        }
 
         let saved_session = load_saved_session();
         let initial_screen = if saved_session.is_some() { Screen::Lobby } else { Screen::Auth };
@@ -221,6 +267,10 @@ impl SyncYtmApp {
 
             current_video: None,
             queue: Vec::new(),
+            infinite_queue: false,
+            is_fetching_infinite: false,
+            infinite_auto_play_pending: false,
+            infinite_excluded_ids: HashSet::new(),
             is_playing: false,
             track_duration_sec: 240.0,
             last_drift_ping: Instant::now(),
@@ -230,6 +280,8 @@ impl SyncYtmApp {
             resync_sent_at: None,
             sync_status_toast: None,
             is_resolving_track: false,
+            resolve_gen: 0,
+            seeking_pos: None,
             auto_resync_at: None,
 
             search_query: String::new(),
@@ -247,6 +299,7 @@ impl SyncYtmApp {
             rx_room_action: None,
             rx_search: None,
             rx_import: None,
+            rx_infinite_rec: None,
             tx_track_resolved,
             rx_track_resolved,
 
@@ -258,6 +311,16 @@ impl SyncYtmApp {
             deps_status,
             rx_deps,
             deps_banner_dismiss_at: None,
+
+            settings,
+            show_settings: false,
+            thumbnails: ThumbnailCache::new(),
+            update_status: UpdateStatus::Idle,
+            update_banner_dismissed: false,
+            tx_update,
+            rx_update,
+            resolve_started_at: None,
+            last_discord_snapshot: None,
         };
 
         if app.user_session.is_some() {
@@ -376,6 +439,112 @@ impl SyncYtmApp {
         }
     }
 
+    fn spawn_track_resolve(&mut self, video: VideoItem, start_time: f64, play_flag: bool) {
+        self.resolve_gen = self.resolve_gen.wrapping_add(1);
+        let gen_id = self.resolve_gen;
+        self.is_resolving_track = true;
+        self.audio.reset_finished();
+
+        let yt = self.youtube.clone();
+        let vid_id = video.id.clone();
+        let tx = self.tx_track_resolved.clone();
+        let mode = self.settings.playback_mode;
+        let max_cache_mb = self.settings.max_cache_mb;
+        tokio::spawn(async move {
+            match yt.resolve_or_download_audio(&vid_id, mode, max_cache_mb).await {
+                Ok((url, duration)) => {
+                    let _ = tx.send(Ok(TrackResolved {
+                        gen_id,
+                        url,
+                        duration,
+                        video,
+                        start_time,
+                        play_flag,
+                    }));
+                }
+                Err(e) => {
+                    let _ = tx.send(Err((gen_id, e)));
+                }
+            }
+        });
+    }
+
+    fn sync_discord_presence(&mut self, force: bool) {
+        let Some(ref r) = self.current_room else {
+            return;
+        };
+        let now_epoch = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+
+        let video_id = self
+            .current_video
+            .as_ref()
+            .map(|v| v.id.clone())
+            .unwrap_or_default();
+        let progress = self.audio.get_time_sec();
+        let expected_start_epoch = if self.is_playing {
+            (now_epoch - (progress as i64)).max(0)
+        } else {
+            0
+        };
+        let duration_i64 = self.track_duration_sec as i64;
+
+        let snapshot = DiscordSnapshot {
+            room_id: r.id.clone(),
+            video_id: video_id.clone(),
+            is_playing: self.is_playing,
+            expected_start_epoch,
+            duration_sec: duration_i64,
+        };
+
+        let should_send = if force {
+            true
+        } else if let Some(ref prev) = self.last_discord_snapshot {
+            prev.room_id != snapshot.room_id
+                || prev.video_id != snapshot.video_id
+                || prev.is_playing != snapshot.is_playing
+                || (prev.expected_start_epoch - snapshot.expected_start_epoch).abs() >= 2
+                || (prev.duration_sec - snapshot.duration_sec).abs() >= 2
+        } else {
+            true
+        };
+
+        if !should_send {
+            return;
+        }
+
+        self.last_discord_snapshot = Some(snapshot);
+        self.last_discord_update = Instant::now();
+
+        let title = self
+            .current_video
+            .as_ref()
+            .map(|v| v.title.as_str())
+            .unwrap_or("");
+        let artist = self
+            .current_video
+            .as_ref()
+            .map(|v| v.channel.as_str())
+            .unwrap_or("");
+        let thumb_owned = self
+            .current_video
+            .as_ref()
+            .and_then(|v| resolve_thumbnail_url(&v.id, v.thumbnail.as_deref()));
+
+        self.discord.update_presence(
+            title,
+            artist,
+            &r.name,
+            &r.id,
+            thumb_owned.as_deref(),
+            self.is_playing,
+            progress,
+            self.track_duration_sec,
+        );
+    }
+
     fn play_video_local_and_broadcast(&mut self, video: VideoItem) {
         if let Some(dur) = video.duration_sec {
             self.track_duration_sec = dur;
@@ -387,6 +556,7 @@ impl SyncYtmApp {
         self.current_video = Some(video.clone());
         self.is_playing = true;
         self.last_seek_time = Instant::now();
+        self.resolve_started_at = None;
         self.audio.reset_finished();
 
         // Evict the prefetch entry for this song (we're about to use it)
@@ -395,6 +565,7 @@ impl SyncYtmApp {
         if let Some((url, duration)) = cached {
             // Cache hit → instant playback, no yt-dlp wait
             crate::log_debug!("[Prefetch] Cache HIT for '{}' — playing instantly", video.title);
+            self.resolve_gen = self.resolve_gen.wrapping_add(1);
             self.is_resolving_track = false;
             self.track_duration_sec = duration;
             self.audio.play(&url, 0.0);
@@ -405,22 +576,10 @@ impl SyncYtmApp {
         } else {
             // Cache miss → resolve via yt-dlp (normal path)
             crate::log_debug!("[Prefetch] Cache MISS for '{}' — resolving via yt-dlp", video.title);
-            self.is_resolving_track = true;
-            let yt = self.youtube.clone();
-            let vid_id = video.id.clone();
-            let tx = self.tx_track_resolved.clone();
-            let vid_clone = video.clone();
-            tokio::spawn(async move {
-                match yt.resolve_audio_url(&vid_id).await {
-                    Ok((url, duration)) => {
-                        let _ = tx.send(Ok((url, duration, vid_clone, 0.0, true)));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                    }
-                }
-            });
+            self.spawn_track_resolve(video.clone(), 0.0, true);
         }
+
+        self.sync_discord_presence(true);
 
         if let Some(ref rt) = self.realtime {
             rt.send(SyncData::PlayVideo {
@@ -444,6 +603,73 @@ impl SyncYtmApp {
         }
     }
 
+    fn spawn_infinite_recommendation(&mut self, auto_play: bool) {
+        if self.is_fetching_infinite {
+            if auto_play {
+                self.infinite_auto_play_pending = true;
+            }
+            return;
+        }
+        if self.queue.is_empty() && self.current_video.is_none() {
+            return;
+        }
+
+        self.is_fetching_infinite = true;
+        if auto_play {
+            self.infinite_auto_play_pending = true;
+        }
+
+        let yt = self.youtube.clone();
+        let queue_snapshot = self.queue.clone();
+        let current_snapshot = self.current_video.clone();
+        let excluded_snapshot = self.infinite_excluded_ids.clone();
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.rx_infinite_rec = Some(rx);
+
+        tokio::spawn(async move {
+            let res = yt
+                .get_next_infinite_queue_track(
+                    &queue_snapshot,
+                    current_snapshot.as_ref(),
+                    &excluded_snapshot,
+                )
+                .await;
+            let _ = tx.send(res);
+        });
+    }
+
+    fn toggle_infinite_queue(&mut self) {
+        if !self.has_controls() {
+            return;
+        }
+        let next_enabled = !self.infinite_queue;
+        self.infinite_queue = next_enabled;
+
+        if let Some(ref rt) = self.realtime {
+            rt.send(SyncData::InfiniteQueueToggle { enabled: next_enabled });
+        }
+
+        if self.is_host {
+            if let (Some(ref u), Some(ref r)) = (&self.user_session, &self.current_room) {
+                let sb = self.supabase.clone();
+                let token = u.access_token.clone();
+                let r_id = r.id.clone();
+                tokio::spawn(async move {
+                    let _ = sb.update_infinite_queue(&token, &r_id, next_enabled).await;
+                });
+            }
+        }
+
+        self.sync_status_toast = Some((
+            if next_enabled {
+                "Infinite Queue enabled".to_string()
+            } else {
+                "Infinite Queue disabled".to_string()
+            },
+            Instant::now(),
+        ));
+    }
+
     fn next_track(&mut self) {
         if self.queue.is_empty() {
             return;
@@ -465,6 +691,9 @@ impl SyncYtmApp {
         if let Some(next) = next_song {
             crate::log_debug!("[Playlist] Next track: {}", next.title);
             self.play_video_local_and_broadcast(next);
+        } else if self.infinite_queue && self.is_host {
+            crate::log_debug!("[InfiniteQueue] End of queue reached — fetching next recommendation...");
+            self.spawn_infinite_recommendation(true);
         } else {
             crate::log_debug!("[Playlist] End of playlist reached.");
             self.is_playing = false;
@@ -519,9 +748,11 @@ impl SyncYtmApp {
         self.prefetching_id = Some(id.clone());
         let yt = self.youtube.clone();
         let tx = self.tx_prefetch.clone();
+        let mode = self.settings.playback_mode;
+        let max_cache_mb = self.settings.max_cache_mb;
         crate::log_debug!("[Prefetch] Starting background resolve for: {}", video.title);
         tokio::spawn(async move {
-            if let Ok((url, duration)) = yt.resolve_audio_url(&id).await {
+            if let Ok((url, duration)) = yt.resolve_or_download_audio(&id, mode, max_cache_mb).await {
                 let _ = tx.send((id, url, duration));
             }
         });
@@ -630,8 +861,12 @@ impl SyncYtmApp {
         if let Some(ref rx) = self.rx_search {
             if let Ok(res) = rx.try_recv() {
                 self.is_searching = false;
-                if let Ok(results) = res {
-                    self.search_results = results;
+                match res {
+                    Ok(results) => self.search_results = results,
+                    Err(e) => {
+                        self.sync_status_toast =
+                            Some((format!("Search failed: {}", e), Instant::now()));
+                    }
                 }
                 self.rx_search = None;
             }
@@ -641,12 +876,18 @@ impl SyncYtmApp {
         if let Some(ref rx) = self.rx_import {
             if let Ok(res) = rx.try_recv() {
                 self.is_importing = false;
-                if let Ok(videos) = res {
-                    for v in &videos {
-                        self.queue.push(v.clone());
+                match res {
+                    Ok(videos) => {
+                        for v in &videos {
+                            self.queue.push(v.clone());
+                        }
+                        if let Some(ref rt) = self.realtime {
+                            rt.send(SyncData::QueueAddBatch { videos });
+                        }
                     }
-                    if let Some(ref rt) = self.realtime {
-                        rt.send(SyncData::QueueAddBatch { videos });
+                    Err(e) => {
+                        self.sync_status_toast =
+                            Some((format!("Import failed: {}", e), Instant::now()));
                     }
                 }
                 self.rx_import = None;
@@ -655,25 +896,54 @@ impl SyncYtmApp {
 
         // 6. Track Audio Resolution task
         while let Ok(res) = self.rx_track_resolved.try_recv() {
-            self.is_resolving_track = false;
             match res {
-                Ok((url, duration, _video, start_time, play_flag)) => {
-                    self.track_duration_sec = duration;
-                    self.audio.play(&url, start_time);
-                    if !play_flag {
+                Ok(resolved) => {
+                    if resolved.gen_id != self.resolve_gen || self.screen != Screen::Room {
+                        crate::log_debug!(
+                            "[Audio] Ignoring stale track resolution for '{}'",
+                            resolved.video.title
+                        );
+                        continue;
+                    }
+                    self.is_resolving_track = false;
+                    self.track_duration_sec = resolved.duration;
+                    let mut effective_start = resolved.start_time;
+                    if let Some(started) = self.resolve_started_at.take() {
+                        if !self.is_host && resolved.play_flag && effective_start == 0.0 {
+                            effective_start += started.elapsed().as_secs_f64();
+                        }
+                    }
+                    self.audio.play(&resolved.url, effective_start);
+                    if !resolved.play_flag {
                         self.audio.pause();
                     } else if !self.is_host {
-                        // Automatically trigger precision resync 2.5s after audio loads and starts playing
-                        self.auto_resync_at = Some(Instant::now() + Duration::from_millis(2500));
+                        let delay_ms = match self.settings.playback_mode {
+                            PlaybackMode::CachedDownload => 800,
+                            PlaybackMode::Streaming => 1800,
+                        };
+                        self.auto_resync_at = Some(Instant::now() + Duration::from_millis(delay_ms));
                     }
-                    crate::log_debug!("[Audio] Track started: {} ({:.1}s) at {:.1}s", _video.title, duration, start_time);
+                    self.sync_discord_presence(true);
+                    crate::log_debug!(
+                        "[Audio] Track started: {} ({:.1}s) at {:.1}s",
+                        resolved.video.title,
+                        resolved.duration,
+                        effective_start
+                    );
                     // Kick off prefetch for the next song now that this one is playing
-                    if let Some(next) = self.peek_next_video(&_video.id).cloned() {
+                    if let Some(next) = self.peek_next_video(&resolved.video.id).cloned() {
                         self.start_prefetch(&next);
                     }
                 }
-                Err(_e) => {
-                    crate::log_debug!("[Audio] Track resolution failed: {}", _e);
+                Err((gen_id, err)) => {
+                    if gen_id == self.resolve_gen {
+                        self.is_resolving_track = false;
+                        self.sync_status_toast = Some((
+                            format!("Playback failed: {}", err),
+                            Instant::now(),
+                        ));
+                    }
+                    crate::log_debug!("[Audio] Track resolution failed: {}", err);
                 }
             }
         }
@@ -694,6 +964,77 @@ impl SyncYtmApp {
                     self.deps_banner_dismiss_at = Some(Instant::now() + Duration::from_secs(4));
                 }
                 self.deps_status = status;
+            }
+        }
+
+        // 7b. App auto-updater status
+        while let Ok(status) = self.rx_update.try_recv() {
+            if matches!(status, UpdateStatus::Available { .. }) {
+                self.update_banner_dismissed = false;
+            }
+            self.update_status = status;
+        }
+
+        // 8. Infinite Queue recommendation task
+        if let Some(ref rx) = self.rx_infinite_rec {
+            if let Ok(res) = rx.try_recv() {
+                self.is_fetching_infinite = false;
+                let should_auto_play = self.infinite_auto_play_pending;
+                self.infinite_auto_play_pending = false;
+                self.rx_infinite_rec = None;
+
+                match res {
+                    Ok(Some(mut video)) => {
+                        if self.infinite_queue || should_auto_play {
+                            self.infinite_excluded_ids.insert(video.id.clone());
+                            video.added_by_infinite = Some(true);
+                            self.queue.push(video.clone());
+
+                            if let Some(ref rt) = self.realtime {
+                                rt.send(SyncData::QueueAdd {
+                                    video: video.clone(),
+                                });
+                            }
+
+                            if self.is_host {
+                                if let (Some(ref u), Some(ref r)) = (&self.user_session, &self.current_room) {
+                                    let sb = self.supabase.clone();
+                                    let token = u.access_token.clone();
+                                    let r_id = r.id.clone();
+                                    let q = self.queue.clone();
+                                    tokio::spawn(async move {
+                                        let _ = sb.update_room_state(&token, &r_id, None, Some(&q), None, None).await;
+                                    });
+                                }
+                            }
+
+                            if should_auto_play {
+                                self.play_video_local_and_broadcast(video);
+                            } else if let Some(ref cur) = self.current_video {
+                                if self.peek_next_video(&cur.id).is_some_and(|n| n.id == video.id) {
+                                    self.start_prefetch(&video);
+                                }
+                            }
+                        }
+                    }
+                    Ok(None) => {
+                        crate::log_debug!("[InfiniteQueue] No recommendation found.");
+                        if should_auto_play {
+                            self.is_playing = false;
+                            self.audio.pause();
+                            if let Some(ref rt) = self.realtime {
+                                rt.send(SyncData::Pause);
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        crate::log_debug!("[InfiniteQueue] Recommendation error: {}", err);
+                        if should_auto_play {
+                            self.is_playing = false;
+                            self.audio.pause();
+                        }
+                    }
+                }
             }
         }
     }
@@ -737,7 +1078,7 @@ impl SyncYtmApp {
                     data,
                     ..
                 } => {
-                    self.process_sync_data(data, sender_email, sender_name);
+                    self.process_sync_data(*data, sender_email, sender_name);
                 }
             }
         }
@@ -768,6 +1109,9 @@ impl SyncYtmApp {
                 if let Some(q) = state.queue {
                     self.queue = q;
                 }
+                if let Some(inf) = state.infinite_queue {
+                    self.infinite_queue = inf;
+                }
 
                 let now_ms = current_epoch_ms();
 
@@ -797,29 +1141,16 @@ impl SyncYtmApp {
                     let is_new = self.current_video.as_ref().map(|c| &c.id) != Some(&v.id);
                     self.current_video = Some(v.clone());
 
+                    let sync_threshold = match self.settings.playback_mode {
+                        PlaybackMode::CachedDownload => 0.30,
+                        PlaybackMode::Streaming => 0.60,
+                    };
+
                     if is_new {
-                        let yt = self.youtube.clone();
-                        let vid_id = v.id.clone();
-                        let play_flag = state.is_playing;
-                        let comp_time = compensated_time;
-                        let tx = self.tx_track_resolved.clone();
-                        let vid_clone = v.clone();
-
                         self.last_seek_time = Instant::now();
-                        self.is_resolving_track = true;
-                        self.audio.reset_finished();
-
-                        tokio::spawn(async move {
-                            match yt.resolve_audio_url(&vid_id).await {
-                                Ok((url, duration)) => {
-                                    let _ = tx.send(Ok((url, duration, vid_clone, comp_time, play_flag)));
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(Err(e));
-                                }
-                            }
-                        });
-                    } else if was_resync || (self.audio.get_time_sec() - compensated_time).abs() > 2.5 {
+                        self.resolve_started_at = Some(Instant::now());
+                        self.spawn_track_resolve(v.clone(), compensated_time, state.is_playing);
+                    } else if was_resync || (self.audio.get_time_sec() - compensated_time).abs() > sync_threshold {
                         self.last_seek_time = Instant::now();
                         self.audio.seek(compensated_time);
                     }
@@ -831,6 +1162,7 @@ impl SyncYtmApp {
                 } else {
                     self.audio.pause();
                 }
+                self.sync_discord_presence(true);
 
                 if was_resync {
                     self.pending_resync = false;
@@ -852,6 +1184,7 @@ impl SyncYtmApp {
                             is_playing: self.is_playing,
                             queue: Some(self.queue.clone()),
                             current_video: self.current_video.clone(),
+                            infinite_queue: Some(self.infinite_queue),
                             time: self.audio.get_time_sec(),
                         };
                         rt.send(SyncData::SyncState {
@@ -880,21 +1213,26 @@ impl SyncYtmApp {
                 self.is_playing = true;
                 self.audio.resume();
                 if let Some(t) = time {
-                    if (self.audio.get_time_sec() - t).abs() > 1.2
-                        && self.last_seek_time.elapsed() > Duration::from_secs(3)
-                    {
+                    let threshold = match self.settings.playback_mode {
+                        PlaybackMode::CachedDownload => 0.35,
+                        PlaybackMode::Streaming => 0.80,
+                    };
+                    if (self.audio.get_time_sec() - t).abs() > threshold {
                         self.last_seek_time = Instant::now();
                         self.audio.seek(t);
                     }
                 }
+                self.sync_discord_presence(true);
             }
             SyncData::Pause => {
                 self.is_playing = false;
                 self.audio.pause();
+                self.sync_discord_presence(true);
             }
             SyncData::Seek { time } => {
                 self.last_seek_time = Instant::now();
                 self.audio.seek(time);
+                self.sync_discord_presence(true);
             }
             SyncData::PlayVideo { video } => {
                 if let Some(dur) = video.duration_sec {
@@ -914,10 +1252,16 @@ impl SyncYtmApp {
                 if let Some((url, duration)) = cached {
                     // Cache hit → instant playback
                     crate::log_debug!("[Prefetch] Cache HIT (peer) for '{}' — playing instantly", video.title);
+                    self.resolve_gen = self.resolve_gen.wrapping_add(1);
                     self.is_resolving_track = false;
+                    self.resolve_started_at = None;
                     self.track_duration_sec = duration;
                     self.audio.play(&url, 0.0);
-                    self.auto_resync_at = Some(Instant::now() + Duration::from_millis(2500));
+                    let delay_ms = match self.settings.playback_mode {
+                        PlaybackMode::CachedDownload => 800,
+                        PlaybackMode::Streaming => 1800,
+                    };
+                    self.auto_resync_at = Some(Instant::now() + Duration::from_millis(delay_ms));
                     // Prefetch the next track
                     if let Some(next) = self.peek_next_video(&video.id).cloned() {
                         self.start_prefetch(&next);
@@ -925,22 +1269,10 @@ impl SyncYtmApp {
                 } else {
                     // Cache miss → resolve via yt-dlp
                     crate::log_debug!("[Prefetch] Cache MISS (peer) for '{}' — resolving via yt-dlp", video.title);
-                    self.is_resolving_track = true;
-                    let yt = self.youtube.clone();
-                    let vid_id = video.id.clone();
-                    let tx = self.tx_track_resolved.clone();
-                    let vid_clone = video.clone();
-                    tokio::spawn(async move {
-                        match yt.resolve_audio_url(&vid_id).await {
-                            Ok((url, duration)) => {
-                                let _ = tx.send(Ok((url, duration, vid_clone, 0.0, true)));
-                            }
-                            Err(e) => {
-                                let _ = tx.send(Err(e));
-                            }
-                        }
-                    });
+                    self.resolve_started_at = Some(Instant::now());
+                    self.spawn_track_resolve(video.clone(), 0.0, true);
                 }
+                self.sync_discord_presence(true);
             }
             SyncData::QueueAdd { video } => {
                 if !self.queue.iter().any(|v| v.id == video.id) {
@@ -959,10 +1291,24 @@ impl SyncYtmApp {
             }
             SyncData::QueueRemoveBatch { item_ids } => {
                 let set: HashSet<String> = item_ids.into_iter().collect();
-                self.queue.retain(|v| !set.contains(&v.id) && !v.queue_item_id.as_ref().map_or(false, |qid| set.contains(qid)));
+                self.queue
+                    .retain(|v| !set.contains(&v.id) && !v.queue_item_id.as_ref().is_some_and(|qid| set.contains(qid)));
             }
             SyncData::QueueClear => {
                 self.queue.clear();
+            }
+            SyncData::InfiniteQueueToggle { enabled } => {
+                self.infinite_queue = enabled;
+                if self.is_host {
+                    if let (Some(ref u), Some(ref r)) = (&self.user_session, &self.current_room) {
+                        let sb = self.supabase.clone();
+                        let token = u.access_token.clone();
+                        let r_id = r.id.clone();
+                        tokio::spawn(async move {
+                            let _ = sb.update_infinite_queue(&token, &r_id, enabled).await;
+                        });
+                    }
+                }
             }
             SyncData::Chat { payload } => {
                 self.chat_messages.push(ChatMessage {
@@ -985,9 +1331,14 @@ impl SyncYtmApp {
                     };
                     let target = time + transit;
                     let drift = (self.audio.get_time_sec() - target).abs();
-                    if drift > 3.0 && self.last_seek_time.elapsed() > Duration::from_secs(6) {
+                    let (drift_limit, cooldown_secs) = match self.settings.playback_mode {
+                        PlaybackMode::CachedDownload => (0.35, 3),
+                        PlaybackMode::Streaming => (0.80, 4),
+                    };
+                    if drift > drift_limit && self.last_seek_time.elapsed() > Duration::from_secs(cooldown_secs) {
                         self.last_seek_time = Instant::now();
                         self.audio.seek(target);
+                        self.sync_discord_presence(true);
                     }
                 }
             }
@@ -1011,6 +1362,7 @@ impl SyncYtmApp {
                             time: self.audio.get_time_sec(),
                             queue: Some(self.queue.clone()),
                             current_video: cur_video,
+                            infinite_queue: Some(self.infinite_queue),
                         };
                         if let Some(ref room) = self.current_room {
                             rt.send(SyncData::HostHandoff {
@@ -1022,13 +1374,16 @@ impl SyncYtmApp {
                 }
             }
             SyncData::HostHandoff { state, .. } => {
-                let is_real_host = self.current_room.as_ref().map_or(false, |r| {
-                    self.user_session.as_ref().map_or(false, |u| r.host_id == u.id)
+                let is_real_host = self.current_room.as_ref().is_some_and(|r| {
+                    self.user_session.as_ref().is_some_and(|u| r.host_id == u.id)
                 });
                 if is_real_host {
                     eprintln!("[Handoff] Reclaiming live room state from acting host");
                     if let Some(q) = state.queue {
                         self.queue = q;
+                    }
+                    if let Some(inf) = state.infinite_queue {
+                        self.infinite_queue = inf;
                     }
                     if let Some(ref v) = state.current_video {
                         if let Some(dur) = v.duration_sec {
@@ -1037,25 +1392,8 @@ impl SyncYtmApp {
                     }
                     self.current_video = state.current_video.clone();
                     self.is_playing = state.is_playing;
-                    if let Some(ref v) = state.current_video {
-                        let yt = self.youtube.clone();
-                        let vid_id = v.id.clone();
-                        let tx = self.tx_track_resolved.clone();
-                        let vid_clone = v.clone();
-                        let comp_time = state.time;
-                        let is_play = state.is_playing;
-                        self.is_resolving_track = true;
-                        self.audio.reset_finished();
-                        tokio::spawn(async move {
-                            match yt.resolve_audio_url(&vid_id).await {
-                                Ok((url, duration)) => {
-                                    let _ = tx.send(Ok((url, duration, vid_clone, comp_time, is_play)));
-                                }
-                                Err(e) => {
-                                    let _ = tx.send(Err(e));
-                                }
-                            }
-                        });
+                    if let Some(v) = state.current_video {
+                        self.spawn_track_resolve(v, state.time, state.is_playing);
                     } else {
                         self.audio.seek(state.time);
                     }
@@ -1076,7 +1414,7 @@ impl SyncYtmApp {
             }
         }
 
-        if self.is_host && self.is_playing && self.last_drift_ping.elapsed() > Duration::from_secs(6) {
+        if self.is_host && self.is_playing && self.last_drift_ping.elapsed() > Duration::from_secs(3) {
             self.last_drift_ping = Instant::now();
             if let Some(ref rt) = self.realtime {
                 rt.send(SyncData::TimePing {
@@ -1086,29 +1424,31 @@ impl SyncYtmApp {
             }
         }
 
-        if self.last_discord_update.elapsed() > Duration::from_secs(2) {
-            self.last_discord_update = Instant::now();
-            if let Some(ref r) = self.current_room {
-                let title = self.current_video.as_ref().map(|v| v.title.as_str()).unwrap_or("");
-                let artist = self.current_video.as_ref().map(|v| v.channel.as_str()).unwrap_or("");
-                let thumbnail = self.current_video.as_ref().and_then(|v| v.thumbnail.as_deref());
-                self.discord.update_presence(
-                    title,
-                    artist,
-                    &r.name,
-                    &r.id,
-                    thumbnail,
-                    self.is_playing,
-                    self.audio.get_time_sec(),
-                    self.track_duration_sec,
-                );
-            }
+        if self.last_discord_update.elapsed() > Duration::from_secs(1) {
+            self.sync_discord_presence(false);
         }
 
         // Auto-advance queue when current song ends (HOST ONLY!)
         if self.is_host && self.is_playing && !self.is_resolving_track && self.audio.is_finished() {
             self.audio.reset_finished();
             self.next_track();
+        }
+
+        // Proactively keep at least 1 upcoming track queued when Infinite Queue is enabled (HOST ONLY!)
+        if self.is_host && self.infinite_queue && !self.is_fetching_infinite {
+            let needs_next = if self.queue.is_empty() {
+                self.current_video.is_some()
+            } else if let Some(ref cur) = self.current_video {
+                match self.queue.iter().position(|v| v.id == cur.id) {
+                    Some(idx) => idx + 1 >= self.queue.len(),
+                    None => self.queue.len() <= 1,
+                }
+            } else {
+                false
+            };
+            if needs_next {
+                self.spawn_infinite_recommendation(false);
+            }
         }
     }
 }
@@ -1144,8 +1484,11 @@ impl eframe::App for SyncYtmApp {
         self.poll_async_tasks();
         self.handle_realtime_events();
         self.check_periodic_tasks();
+        self.thumbnails.poll(ctx);
 
         self.ui_deps_banner(ctx);
+        self.ui_update_banner(ctx);
+        self.ui_settings_modal(ctx);
 
         egui::CentralPanel::default().show(ctx, |ui| match self.screen {
             Screen::Auth => self.ui_auth(ui),
@@ -1303,11 +1646,12 @@ impl SyncYtmApp {
 
                     ui.label(RichText::new("Password").size(12.0).color(TEXT_MUTED));
                     ui.add_space(2.0);
-                    ui.add(
+                    let pwd_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.auth_password)
                             .password(true)
                             .desired_width(f32::INFINITY)
                     );
+                    let enter_submit = pwd_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     ui.add_space(16.0);
 
                     if let Some(ref err) = self.auth_error.clone() {
@@ -1329,27 +1673,35 @@ impl SyncYtmApp {
                     .fill(if self.auth_loading { TEXT_SUBTLE } else { ACCENT })
                     .min_size(Vec2::new(ui.available_width(), 36.0));
 
-                    if ui.add_enabled(!self.auth_loading, btn).clicked() {
-                        let sb = self.supabase.clone();
+                    if (ui.add_enabled(!self.auth_loading, btn).clicked() || enter_submit) && !self.auth_loading {
                         let email = self.auth_email.trim().to_string();
                         let pwd = self.auth_password.clone();
                         let username = self.auth_username.trim().to_string();
                         let is_signup = self.auth_is_signup;
 
-                        let (tx, rx) = crossbeam_channel::bounded::<Result<UserSession, String>>(1);
-                        self.auth_loading = true;
-                        self.auth_error = None;
-
-                        tokio::spawn(async move {
-                            let res = if is_signup {
-                                sb.signup(&email, &pwd, &username).await
+                        if email.is_empty() || pwd.is_empty() || (is_signup && username.is_empty()) {
+                            self.auth_error = Some(if is_signup {
+                                "Please enter username, email, and password.".to_string()
                             } else {
-                                sb.login(&email, &pwd).await
-                            };
-                            let _ = tx.send(res);
-                        });
+                                "Please enter email and password.".to_string()
+                            });
+                        } else {
+                            let sb = self.supabase.clone();
+                            let (tx, rx) = crossbeam_channel::bounded::<Result<UserSession, String>>(1);
+                            self.auth_loading = true;
+                            self.auth_error = None;
 
-                        self.rx_auth = Some(rx);
+                            tokio::spawn(async move {
+                                let res = if is_signup {
+                                    sb.signup(&email, &pwd, &username).await
+                                } else {
+                                    sb.login(&email, &pwd).await
+                                };
+                                let _ = tx.send(res);
+                            });
+
+                            self.rx_auth = Some(rx);
+                        }
                     }
 
                     ui.add_space(10.0);
@@ -1412,6 +1764,11 @@ impl SyncYtmApp {
                 }
                 if let Some(ref u) = self.user_session {
                     ui.label(RichText::new(&u.username).strong().color(ACCENT).size(13.0));
+                }
+                if ui.add(egui::Button::new(
+                    RichText::new("⚙ Settings").size(12.0).color(TEXT_MUTED)
+                ).fill(Color32::TRANSPARENT)).clicked() {
+                    self.show_settings = true;
                 }
             });
         });
@@ -1644,8 +2001,13 @@ impl SyncYtmApp {
     }
 
     fn leave_room(&mut self) {
+        self.resolve_gen = self.resolve_gen.wrapping_add(1);
+        self.is_resolving_track = false;
+        self.seeking_pos = None;
         self.audio.stop();
         self.discord.clear();
+        self.last_discord_snapshot = None;
+        self.resolve_started_at = None;
         if let Some(ref rt) = self.realtime {
             rt.close();
         }
@@ -1660,6 +2022,11 @@ impl SyncYtmApp {
         self.chat_messages.clear();
         self.queue.clear();
         self.current_video = None;
+        self.infinite_queue = false;
+        self.is_fetching_infinite = false;
+        self.infinite_auto_play_pending = false;
+        self.infinite_excluded_ids.clear();
+        self.rx_infinite_rec = None;
         self.is_playing = false;
         self.prefetch_cache.clear();
         self.prefetching_id = None;
@@ -1679,6 +2046,11 @@ impl SyncYtmApp {
             self.current_video = Some(self.queue[0].clone());
         }
         self.is_playing = room.is_playing;
+        self.infinite_queue = room.infinite_queue;
+        self.is_fetching_infinite = false;
+        self.infinite_auto_play_pending = false;
+        self.infinite_excluded_ids.clear();
+        self.rx_infinite_rec = None;
         self.remote_users = room.remote_users.iter().cloned().collect();
         self.peers.clear();
 
@@ -1688,6 +2060,7 @@ impl SyncYtmApp {
             }
         }
 
+        let initial_progress = room.progress.unwrap_or(0.0);
         let rt = RealtimeClient::new(room.id.clone(), u.clone());
         self.realtime = Some(rt);
         self.current_room = Some(room);
@@ -1695,28 +2068,13 @@ impl SyncYtmApp {
         self.screen = Screen::Room;
         self.chat_messages.clear();
         self.song_requests.clear();
+        self.seeking_pos = None;
         self.last_seek_time = Instant::now();
         self.last_discord_update = Instant::now();
 
-        if let Some(ref v) = self.current_video {
-            let yt = self.youtube.clone();
-            let vid_id = v.id.clone();
+        if let Some(v) = self.current_video.clone() {
             let is_play = self.is_playing;
-            let tx = self.tx_track_resolved.clone();
-            let vid_clone = v.clone();
-            self.is_resolving_track = true;
-            self.audio.reset_finished();
-
-            tokio::spawn(async move {
-                match yt.resolve_audio_url(&vid_id).await {
-                    Ok((url, duration)) => {
-                        let _ = tx.send(Ok((url, duration, vid_clone, 0.0, is_play)));
-                    }
-                    Err(e) => {
-                        let _ = tx.send(Err(e));
-                    }
-                }
-            });
+            self.spawn_track_resolve(v, initial_progress, is_play);
         }
     }
 
@@ -1766,7 +2124,7 @@ impl SyncYtmApp {
             }
 
             // Connection badge
-            let is_conn = self.realtime.as_ref().map_or(false, |r| r.is_connected());
+            let is_conn = self.realtime.as_ref().is_some_and(|r| r.is_connected());
             if is_conn {
                 ui.label(RichText::new(" Connected ").background_color(SUCCESS).color(Color32::BLACK).size(10.0));
             } else {
@@ -1782,13 +2140,18 @@ impl SyncYtmApp {
                     self.leave_room();
                 }
 
-                if !self.is_host {
-                    if ui.add(egui::Button::new(
+                if ui.add(egui::Button::new(
+                    RichText::new("⚙ Settings").size(12.0).color(TEXT_MUTED)
+                ).fill(Color32::TRANSPARENT)).clicked() {
+                    self.show_settings = true;
+                }
+
+                if !self.is_host
+                    && ui.add(egui::Button::new(
                         RichText::new("⚡ Resync").strong().size(12.0).color(INFO)
                     ).fill(Color32::TRANSPARENT)).clicked() {
                         self.trigger_resync();
                     }
-                }
 
                 // Copy invite link
                 if let Some(ref r) = self.current_room.clone() {
@@ -1833,6 +2196,14 @@ impl SyncYtmApp {
             .rounding(4.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
+                    // Track thumbnail (left)
+                    let thumb_url = self
+                        .current_video
+                        .as_ref()
+                        .and_then(|v| resolve_thumbnail_url(&v.id, v.thumbnail.as_deref()));
+                    self.draw_thumbnail(ui, thumb_url.as_deref(), Vec2::new(64.0, 48.0));
+                    ui.add_space(6.0);
+
                     // Track info (left side)
                     ui.vertical(|ui| {
                         let title   = self.current_video.as_ref().map(|v| v.title.as_str()).unwrap_or("No song playing");
@@ -1845,8 +2216,12 @@ impl SyncYtmApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         // Volume slider
                         let mut vol = self.audio.get_volume() * 100.0;
-                        ui.add(egui::Slider::new(&mut vol, 0.0_f32..=100.0_f32).text("").show_value(false));
-                        self.audio.set_volume(vol / 100.0);
+                        if ui
+                            .add(egui::Slider::new(&mut vol, 0.0_f32..=100.0_f32).text("").show_value(false))
+                            .changed()
+                        {
+                            self.audio.set_volume(vol / 100.0);
+                        }
                         ui.label(RichText::new("Vol").size(11.0).color(TEXT_MUTED));
 
                         let can_control = self.has_controls();
@@ -1869,6 +2244,7 @@ impl SyncYtmApp {
                                         rt.send(SyncData::Pause);
                                     }
                                 }
+                                self.sync_discord_presence(true);
                             }
 
                             if ui.add(egui::Button::new(RichText::new("⏮").size(16.0)).fill(Color32::TRANSPARENT)).clicked() {
@@ -1881,23 +2257,34 @@ impl SyncYtmApp {
                 ui.add_space(6.0);
 
                 // Progress row
-                let current_sec = self.audio.get_time_sec();
-                let dur_sec     = self.track_duration_sec;
-                let mut seek_pos = current_sec;
+                let dur_sec = self.track_duration_sec.max(1.0);
+                let current_sec = self.audio.get_time_sec().clamp(0.0, dur_sec);
+                let mut seek_pos = self.seeking_pos.unwrap_or(current_sec);
+                let can_control = self.has_controls();
 
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(format_duration(current_sec)).size(11.0).color(TEXT_MUTED));
-                    let slider_resp = ui.add(
+                    ui.label(RichText::new(format_duration(seek_pos)).size(11.0).color(TEXT_MUTED));
+                    let slider_resp = ui.add_enabled(
+                        can_control,
                         egui::Slider::new(&mut seek_pos, 0.0_f64..=dur_sec)
                             .show_value(false)
                             .trailing_fill(true),
                     );
-                    if slider_resp.drag_stopped() && self.has_controls() {
-                        self.last_seek_time = Instant::now();
-                        self.audio.seek(seek_pos);
-                        if let Some(ref rt) = self.realtime {
-                            rt.send(SyncData::Seek { time: seek_pos });
+                    if can_control {
+                        if slider_resp.dragged() {
+                            self.seeking_pos = Some(seek_pos);
                         }
+                        if slider_resp.drag_stopped() {
+                            self.seeking_pos = None;
+                            self.last_seek_time = Instant::now();
+                            self.audio.seek(seek_pos);
+                            if let Some(ref rt) = self.realtime {
+                                rt.send(SyncData::Seek { time: seek_pos });
+                            }
+                            self.sync_discord_presence(true);
+                        }
+                    } else {
+                        self.seeking_pos = None;
                     }
                     ui.label(RichText::new(format_duration(dur_sec)).size(11.0).color(TEXT_MUTED));
                 });
@@ -2006,13 +2393,36 @@ impl SyncYtmApp {
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("Upcoming Tracks").strong().size(14.0).color(TEXT_PRIMARY));
+            if !self.has_controls() && self.infinite_queue {
+                ui.label(RichText::new("∞ Infinite").size(11.0).color(ACCENT).strong());
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if self.has_controls() {
-                    if ui.add(egui::Button::new(RichText::new("Clear Queue").size(12.0).color(TEXT_MUTED)).fill(Color32::TRANSPARENT)).clicked() {
+                if self.has_controls()
+                    && !self.queue.is_empty()
+                    && ui.add(egui::Button::new(RichText::new("Clear Queue").size(12.0).color(TEXT_MUTED)).fill(Color32::TRANSPARENT)).clicked() {
                         self.queue.clear();
                         if let Some(ref rt) = self.realtime {
                             rt.send(SyncData::QueueClear);
                         }
+                    }
+                if self.has_controls() {
+                    let inf_label = if self.is_fetching_infinite {
+                        "∞ Adding..."
+                    } else if self.infinite_queue {
+                        "∞ Infinite: ON"
+                    } else {
+                        "∞ Infinite"
+                    };
+                    let btn = egui::Button::new(
+                        RichText::new(inf_label)
+                            .size(12.0)
+                            .color(if self.infinite_queue { ACCENT } else { TEXT_MUTED })
+                            .strong()
+                    )
+                    .fill(if self.infinite_queue { BG_ACTIVE } else { Color32::TRANSPARENT })
+                    .stroke(Stroke::new(1.0_f32, if self.infinite_queue { BORDER_ACTIVE } else { BORDER }));
+                    if ui.add(btn).on_hover_text("Auto-adds the closest matching songs based on the whole queue").clicked() {
+                        self.toggle_infinite_queue();
                     }
                 }
             });
@@ -2029,7 +2439,7 @@ impl SyncYtmApp {
 
         egui::ScrollArea::vertical().show(ui, |ui| {
             for (idx, song) in self.queue.iter().enumerate() {
-                let is_current = self.current_video.as_ref().map_or(false, |c| {
+                let is_current = self.current_video.as_ref().is_some_and(|c| {
                     (!c.id.is_empty() && c.id == song.id)
                         || (!c.title.is_empty() && c.title == song.title)
                         || (c.queue_item_id.is_some() && c.queue_item_id == song.queue_item_id)
@@ -2055,7 +2465,12 @@ impl SyncYtmApp {
                                         .size(13.0)
                                         .color(if is_current { Color32::WHITE } else { TEXT_PRIMARY }),
                                 );
-                                ui.label(RichText::new(&song.channel).size(11.0).color(TEXT_MUTED));
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new(&song.channel).size(11.0).color(TEXT_MUTED));
+                                    if song.added_by_infinite == Some(true) {
+                                        ui.label(RichText::new("• ∞ Auto").size(10.5).color(ACCENT));
+                                    }
+                                });
                             });
 
                             if self.has_controls() {
@@ -2164,8 +2579,9 @@ impl SyncYtmApp {
         let mut video_to_request = None;
         let has_ctrl = self.has_controls();
 
+        let search_items = self.search_results.clone();
         egui::ScrollArea::vertical().show(ui, |ui| {
-            for video in &self.search_results {
+            for video in &search_items {
                 egui::Frame::none()
                     .fill(BG_CARD)
                     .stroke(Stroke::new(1.0_f32, BORDER))
@@ -2173,6 +2589,9 @@ impl SyncYtmApp {
                     .rounding(4.0)
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
+                            let thumb_url = resolve_thumbnail_url(&video.id, video.thumbnail.as_deref());
+                            self.draw_thumbnail(ui, thumb_url.as_deref(), Vec2::new(64.0, 36.0));
+                            ui.add_space(6.0);
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(&video.title).strong().size(13.0).color(TEXT_PRIMARY));
                                 ui.label(RichText::new(&video.channel).size(11.0).color(TEXT_MUTED));
@@ -2294,7 +2713,7 @@ impl SyncYtmApp {
 
         let mut toggle_remote = None;
 
-        let peers_snapshot: Vec<_> = self.peers.iter().cloned().collect();
+        let peers_snapshot: Vec<_> = self.peers.to_vec();
         for peer in &peers_snapshot {
             let is_main_host = self.current_room.as_ref().map(|r| r.host_id == peer.peer_id).unwrap_or(false);
             let is_acting    = self.active_host_id.as_ref().map(|id| id == &peer.peer_id && !is_main_host).unwrap_or(false);
@@ -2341,6 +2760,368 @@ impl SyncYtmApp {
             if let Some(ref rt) = self.realtime {
                 rt.send(SyncData::GrantRemote { target_email, value: val });
             }
+        }
+    }
+
+    fn draw_thumbnail(&mut self, ui: &mut egui::Ui, url: Option<&str>, size: Vec2) {
+        let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+        let tex_id = url.and_then(|u| self.thumbnails.get_or_fetch(u));
+        if let Some(id) = tex_id {
+            ui.painter().image(
+                id,
+                rect,
+                egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                Color32::WHITE,
+            );
+            ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0_f32, BORDER));
+        } else {
+            ui.painter().rect_filled(rect, 4.0, BG_BASE);
+            ui.painter().rect_stroke(rect, 4.0, Stroke::new(1.0_f32, BORDER));
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "♪",
+                egui::FontId::proportional(16.0),
+                TEXT_SUBTLE,
+            );
+        }
+    }
+
+    fn ui_update_banner(&mut self, ctx: &egui::Context) {
+        if self.update_banner_dismissed {
+            return;
+        }
+        let show = matches!(
+            self.update_status,
+            UpdateStatus::Available { .. } | UpdateStatus::Downloading { .. } | UpdateStatus::Restarting
+        );
+        if !show {
+            return;
+        }
+
+        let mut start_download: Option<(String, Option<String>, Option<String>)> = None;
+        let mut dismiss = false;
+
+        egui::TopBottomPanel::top("app_update_banner")
+            .frame(
+                egui::Frame::none()
+                    .fill(BG_ACTIVE)
+                    .stroke(Stroke::new(1.0_f32, ACCENT))
+                    .inner_margin(Margin::symmetric(16.0, 8.0)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    match &self.update_status {
+                        UpdateStatus::Available {
+                            version,
+                            zip_url,
+                            setup_url,
+                            ..
+                        } => {
+                            ui.label(
+                                RichText::new(format!(
+                                    "🚀 Update available: v{} (current v{})",
+                                    version,
+                                    updater::current_version()
+                                ))
+                                .strong()
+                                .size(12.0)
+                                .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Later").size(11.0).color(TEXT_MUTED),
+                                        )
+                                        .fill(Color32::TRANSPARENT),
+                                    )
+                                    .clicked()
+                                {
+                                    dismiss = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Update Now")
+                                                .size(11.5)
+                                                .strong()
+                                                .color(Color32::WHITE),
+                                        )
+                                        .fill(ACCENT),
+                                    )
+                                    .clicked()
+                                {
+                                    start_download = Some((
+                                        version.clone(),
+                                        zip_url.clone(),
+                                        setup_url.clone(),
+                                    ));
+                                }
+                            });
+                        }
+                        UpdateStatus::Downloading {
+                            version,
+                            progress_pct,
+                        } => {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!("Downloading v{}…", version))
+                                    .size(12.0)
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add(
+                                egui::ProgressBar::new(*progress_pct)
+                                    .desired_width(180.0)
+                                    .text(format!("{:.0}%", progress_pct * 100.0)),
+                            );
+                        }
+                        UpdateStatus::Restarting => {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Installing update & restarting…")
+                                    .size(12.0)
+                                    .color(SUCCESS),
+                            );
+                        }
+                        _ => {}
+                    }
+                });
+            });
+
+        if dismiss {
+            self.update_banner_dismissed = true;
+        }
+        if let Some((ver, zip_u, setup_u)) = start_download {
+            let tx = self.tx_update.clone();
+            tokio::spawn(async move {
+                updater::download_and_install_update(tx, ver, zip_u, setup_u).await;
+            });
+        }
+    }
+
+    fn ui_settings_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_settings {
+            return;
+        }
+
+        let mut open = self.show_settings;
+        let mut settings_changed = false;
+        let mut trigger_update_check = false;
+        let mut start_download: Option<(String, Option<String>, Option<String>)> = None;
+
+        egui::Window::new("⚙ Settings")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+            .fixed_size(Vec2::new(460.0, 0.0))
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.label(RichText::new("Playback Mode").strong().size(13.5).color(TEXT_PRIMARY));
+                ui.add_space(4.0);
+
+                let prev_mode = self.settings.playback_mode;
+                if ui
+                    .radio_value(
+                        &mut self.settings.playback_mode,
+                        PlaybackMode::CachedDownload,
+                        RichText::new("Cached Download (Default · Recommended)")
+                            .strong()
+                            .size(12.5),
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+                ui.indent("cached_desc", |ui| {
+                    ui.label(
+                        RichText::new("Downloads tracks to local cache before playback. Instant seeking, zero buffering, and tightest room sync.")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+
+                ui.add_space(4.0);
+                if ui
+                    .radio_value(
+                        &mut self.settings.playback_mode,
+                        PlaybackMode::Streaming,
+                        RichText::new("Direct Streaming (yt-dlp)").strong().size(12.5),
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+                ui.indent("stream_desc", |ui| {
+                    ui.label(
+                        RichText::new("Streams audio directly without saving to disk. Uses less disk space, but seeking takes longer.")
+                            .size(11.0)
+                            .color(TEXT_MUTED),
+                    );
+                });
+
+                if self.settings.playback_mode != prev_mode {
+                    self.prefetch_cache.clear();
+                }
+
+                ui.add_space(8.0);
+                ui.add(egui::Separator::default());
+                ui.add_space(6.0);
+
+                // Audio Cache section
+                ui.label(RichText::new("Audio Cache").strong().size(13.5).color(TEXT_PRIMARY));
+                ui.add_space(4.0);
+                let (cache_bytes, cache_files) = crate::settings::cache_stats();
+                let cache_mb = cache_bytes as f64 / (1024.0 * 1024.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Used: {:.1} MB ({} tracks)", cache_mb, cache_files))
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button(RichText::new("Clear Cache").size(11.5)).clicked() {
+                            crate::settings::clear_cache();
+                            self.prefetch_cache.clear();
+                        }
+                    });
+                });
+
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Max Cache Size:").size(12.0).color(TEXT_MUTED));
+                    for &(label, mb) in &[("250 MB", 250), ("500 MB", 500), ("1 GB", 1024), ("2 GB", 2048)] {
+                        if ui
+                            .selectable_label(self.settings.max_cache_mb == mb, label)
+                            .clicked()
+                        {
+                            self.settings.max_cache_mb = mb;
+                            settings_changed = true;
+                            crate::settings::enforce_cache_limit(mb);
+                        }
+                    }
+                });
+
+                ui.add_space(8.0);
+                ui.add(egui::Separator::default());
+                ui.add_space(6.0);
+
+                // Updates section
+                ui.label(RichText::new("Updates (GitHub Releases)").strong().size(13.5).color(TEXT_PRIMARY));
+                ui.add_space(4.0);
+                if ui
+                    .checkbox(
+                        &mut self.settings.auto_check_updates,
+                        "Automatically check for updates on startup",
+                    )
+                    .changed()
+                {
+                    settings_changed = true;
+                }
+
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Current version: v{}", updater::current_version()))
+                            .size(12.0)
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let checking = matches!(
+                            self.update_status,
+                            UpdateStatus::Checking | UpdateStatus::Downloading { .. }
+                        );
+                        if ui
+                            .add_enabled(!checking, egui::Button::new("Check for Updates"))
+                            .clicked()
+                        {
+                            trigger_update_check = true;
+                        }
+                    });
+                });
+
+                ui.add_space(4.0);
+                match &self.update_status {
+                    UpdateStatus::Idle => {}
+                    UpdateStatus::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(RichText::new("Checking GitHub Releases…").size(12.0).color(INFO));
+                        });
+                    }
+                    UpdateStatus::UpToDate(v) => {
+                        ui.label(
+                            RichText::new(format!("✓ You are on the latest version (v{}).", v))
+                                .size(12.0)
+                                .color(SUCCESS),
+                        );
+                    }
+                    UpdateStatus::Available {
+                        version,
+                        zip_url,
+                        setup_url,
+                        ..
+                    } => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(format!("🚀 v{} is available!", version))
+                                    .strong()
+                                    .size(12.0)
+                                    .color(WARNING),
+                            );
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Download & Install")
+                                            .size(11.5)
+                                            .color(Color32::WHITE)
+                                            .strong(),
+                                    )
+                                    .fill(ACCENT),
+                                )
+                                .clicked()
+                            {
+                                start_download = Some((
+                                    version.clone(),
+                                    zip_url.clone(),
+                                    setup_url.clone(),
+                                ));
+                            }
+                        });
+                    }
+                    UpdateStatus::Downloading {
+                        version,
+                        progress_pct,
+                    } => {
+                        ui.add(
+                            egui::ProgressBar::new(*progress_pct)
+                                .text(format!("Downloading v{} ({:.0}%)", version, progress_pct * 100.0)),
+                        );
+                    }
+                    UpdateStatus::Restarting => {
+                        ui.label(RichText::new("Restarting to apply update…").size(12.0).color(SUCCESS));
+                    }
+                    UpdateStatus::Error(err) => {
+                        ui.label(RichText::new(format!("⚠ {}", err)).size(11.5).color(ACCENT));
+                    }
+                }
+            });
+
+        self.show_settings = open;
+        if settings_changed {
+            save_settings(&self.settings);
+        }
+        if trigger_update_check {
+            let tx = self.tx_update.clone();
+            tokio::spawn(async move {
+                updater::check_for_updates(tx).await;
+            });
+        }
+        if let Some((ver, zip_u, setup_u)) = start_download {
+            let tx = self.tx_update.clone();
+            tokio::spawn(async move {
+                updater::download_and_install_update(tx, ver, zip_u, setup_u).await;
+            });
         }
     }
 }

@@ -204,7 +204,7 @@ pub async fn install_dependencies(
             }
         };
 
-        let total_size = res.content_length().unwrap_or(24 * 1024 * 1024);
+        let total_size = res.content_length().filter(|&s| s > 0).unwrap_or(24 * 1024 * 1024);
         let part_path = bin_dir.join("yt-dlp.exe.part");
         let target_path = bin_dir.join("yt-dlp.exe");
 
@@ -281,7 +281,7 @@ pub async fn install_dependencies(
             }
         };
 
-        let total_size = res.content_length().unwrap_or(29 * 1024 * 1024);
+        let total_size = res.content_length().filter(|&s| s > 0).unwrap_or(29 * 1024 * 1024);
         let gz_path = bin_dir.join("ffmpeg.gz");
         let part_path = bin_dir.join("ffmpeg.exe.part");
         let target_path = bin_dir.join("ffmpeg.exe");

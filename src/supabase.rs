@@ -192,7 +192,11 @@ impl SupabaseService {
     }
 
     pub async fn get_room(&self, token: &str, room_id: &str) -> Result<Room, String> {
-        let url = format!("{}/rest/v1/rooms?id=eq.{}&select=*&limit=1", SUPABASE_URL, room_id);
+        let url = format!(
+            "{}/rest/v1/rooms?id=eq.{}&select=*&limit=1",
+            SUPABASE_URL,
+            urlencoding::encode(room_id)
+        );
 
         let res = self
             .client
@@ -260,7 +264,11 @@ impl SupabaseService {
         is_playing: Option<bool>,
         progress: Option<f64>,
     ) -> Result<(), String> {
-        let url = format!("{}/rest/v1/rooms?id=eq.{}", SUPABASE_URL, room_id);
+        let url = format!(
+            "{}/rest/v1/rooms?id=eq.{}",
+            SUPABASE_URL,
+            urlencoding::encode(room_id)
+        );
 
         let mut map = serde_json::Map::new();
         if let Some(cv) = current_video {
@@ -288,6 +296,28 @@ impl SupabaseService {
             .send()
             .await;
 
+        Ok(())
+    }
+
+    pub async fn update_infinite_queue(
+        &self,
+        token: &str,
+        room_id: &str,
+        enabled: bool,
+    ) -> Result<(), String> {
+        let url = format!(
+            "{}/rest/v1/rooms?id=eq.{}",
+            SUPABASE_URL,
+            urlencoding::encode(room_id)
+        );
+        let body = json!({ "infinite_queue": enabled });
+        let _ = self
+            .client
+            .patch(&url)
+            .headers(Self::auth_headers(Some(token)))
+            .json(&body)
+            .send()
+            .await;
         Ok(())
     }
 }
