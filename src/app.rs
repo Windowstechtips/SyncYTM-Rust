@@ -146,6 +146,7 @@ pub struct SyncYtmApp {
     resolve_gen: u64,
     seeking_pos: Option<f64>,
     auto_resync_at: Option<Instant>,
+    auto_resync_remaining: u8,
 
     // Search & Add state
     search_query: String,
@@ -284,6 +285,7 @@ impl SyncYtmApp {
             resolve_gen: 0,
             seeking_pos: None,
             auto_resync_at: None,
+            auto_resync_remaining: 0,
 
             search_query: String::new(),
             search_results: Vec::new(),
@@ -926,12 +928,12 @@ impl SyncYtmApp {
                     self.audio.play(&resolved.url, effective_start);
                     if !resolved.play_flag {
                         self.audio.pause();
+                        self.auto_resync_remaining = 0;
+                        self.auto_resync_at = None;
+        self.auto_resync_remaining = 0;
                     } else if !self.is_host {
-                        let delay_ms = match self.settings.playback_mode {
-                            PlaybackMode::CachedDownload => 800,
-                            PlaybackMode::Streaming => 1800,
-                        };
-                        self.auto_resync_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                        self.auto_resync_remaining = 5;
+                        self.auto_resync_at = Some(Instant::now() + Duration::from_secs(5));
                     }
                     self.sync_discord_presence(true);
                     crate::log_debug!(
@@ -1105,6 +1107,16 @@ impl SyncYtmApp {
         }
     }
 
+    fn trigger_silent_resync(&mut self) {
+        let now_ms = current_epoch_ms();
+        self.resync_sent_at = Some(now_ms);
+        if let Some(ref rt) = self.realtime {
+            rt.send(SyncData::RequestSync {
+                client_sent_at: Some(now_ms),
+            });
+        }
+    }
+
     fn process_sync_data(&mut self, data: SyncData, sender_email: String, sender_name: String) {
         match data {
             SyncData::SyncState {
@@ -1267,11 +1279,8 @@ impl SyncYtmApp {
                     self.resolve_started_at = None;
                     self.track_duration_sec = duration;
                     self.audio.play(&url, 0.0);
-                    let delay_ms = match self.settings.playback_mode {
-                        PlaybackMode::CachedDownload => 800,
-                        PlaybackMode::Streaming => 1800,
-                    };
-                    self.auto_resync_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                    self.auto_resync_remaining = 5;
+                    self.auto_resync_at = Some(Instant::now() + Duration::from_secs(5));
                     // Prefetch the next track
                     if let Some(next) = self.peek_next_video(&video.id).cloned() {
                         self.start_prefetch(&next);
@@ -1417,9 +1426,16 @@ impl SyncYtmApp {
         if let Some(target) = self.auto_resync_at {
             if Instant::now() >= target {
                 self.auto_resync_at = None;
-                if !self.is_host && self.is_playing {
-                    eprintln!("[Sync] Auto post-load resync firing to align with host");
-                    self.trigger_resync();
+                if !self.is_host && self.is_playing && self.auto_resync_remaining > 0 {
+                    let step = 6 - self.auto_resync_remaining;
+                    eprintln!("[Sync] Automated post-song resync {}/5 firing", step);
+                    self.trigger_silent_resync();
+                    self.auto_resync_remaining -= 1;
+                    if self.auto_resync_remaining > 0 {
+                        self.auto_resync_at = Some(Instant::now() + Duration::from_secs(5));
+                    }
+                } else {
+                    self.auto_resync_remaining = 0;
                 }
             }
         }
@@ -2032,6 +2048,7 @@ impl SyncYtmApp {
         self.realtime = None;
         self.current_room = None;
         self.auto_resync_at = None;
+        self.auto_resync_remaining = 0;
         self.is_acting_host = false;
         self.active_host_id = None;
         self.acting_host_name = None;
