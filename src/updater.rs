@@ -29,7 +29,7 @@ pub enum UpdateStatus {
 struct GitHubRelease {
     tag_name: String,
     #[serde(default)]
-    body: String,
+    body: Option<String>,
     #[serde(default)]
     assets: Vec<GitHubAsset>,
 }
@@ -138,7 +138,7 @@ pub async fn check_for_updates(tx: crossbeam_channel::Sender<UpdateStatus>) {
 
     let _ = tx.send(UpdateStatus::Available {
         version: release.tag_name.trim_start_matches('v').to_string(),
-        notes: release.body,
+        notes: release.body.unwrap_or_default(),
         zip_url,
         setup_url,
     });

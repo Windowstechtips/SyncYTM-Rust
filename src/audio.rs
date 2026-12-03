@@ -337,6 +337,12 @@ impl AudioController {
     }
 
     pub fn seek(&self, target_sec: f64) {
+        self.state
+            .start_time_bits
+            .store(target_sec.to_bits(), Ordering::Relaxed);
+        self.state.samples_played.store(0, Ordering::Relaxed);
+        self.state.flush_gen.fetch_add(1, Ordering::Release);
+
         let current_url = self
             .state
             .active_url
@@ -344,17 +350,11 @@ impl AudioController {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         if current_url.is_some() {
-            // Seamless seek: defer ring-buffer flush until new FFmpeg chunk arrives
             *self.state.pending_seek_sec.lock().unwrap_or_else(|e| e.into_inner()) =
                 Some(target_sec);
             self.state.eof_reached.store(false, Ordering::Release);
             self.state.is_finished.store(false, Ordering::Release);
             self.state.generation.fetch_add(1, Ordering::Release);
-        } else {
-            self.state
-                .start_time_bits
-                .store(target_sec.to_bits(), Ordering::Relaxed);
-            self.state.samples_played.store(0, Ordering::Relaxed);
         }
     }
 

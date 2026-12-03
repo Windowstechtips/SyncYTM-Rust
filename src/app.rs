@@ -2196,97 +2196,107 @@ impl SyncYtmApp {
             .rounding(4.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Track thumbnail (left)
+                    // Larger 16:9 thumbnail on the left
                     let thumb_url = self
                         .current_video
                         .as_ref()
                         .and_then(|v| resolve_thumbnail_url(&v.id, v.thumbnail.as_deref()));
-                    self.draw_thumbnail(ui, thumb_url.as_deref(), Vec2::new(64.0, 48.0));
-                    ui.add_space(6.0);
+                    self.draw_thumbnail(ui, thumb_url.as_deref(), Vec2::new(128.0, 72.0));
+                    ui.add_space(10.0);
 
-                    // Track info (left side)
+                    // Right column: Title/Controls on top, full-width aligned playback head on bottom
                     ui.vertical(|ui| {
-                        let title   = self.current_video.as_ref().map(|v| v.title.as_str()).unwrap_or("No song playing");
-                        let channel = self.current_video.as_ref().map(|v| v.channel.as_str()).unwrap_or("Queue a song to start listening");
-                        ui.label(RichText::new(title).strong().size(15.0).color(TEXT_PRIMARY));
-                        ui.label(RichText::new(channel).size(12.0).color(TEXT_MUTED));
-                    });
+                        ui.horizontal(|ui| {
+                            ui.vertical(|ui| {
+                                let title   = self.current_video.as_ref().map(|v| v.title.as_str()).unwrap_or("No song playing");
+                                let channel = self.current_video.as_ref().map(|v| v.channel.as_str()).unwrap_or("Queue a song to start listening");
+                                ui.label(RichText::new(title).strong().size(15.0).color(TEXT_PRIMARY));
+                                ui.label(RichText::new(channel).size(12.0).color(TEXT_MUTED));
+                            });
 
-                    // Controls (right side)
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        // Volume slider
-                        let mut vol = self.audio.get_volume() * 100.0;
-                        if ui
-                            .add(egui::Slider::new(&mut vol, 0.0_f32..=100.0_f32).text("").show_value(false))
-                            .changed()
-                        {
-                            self.audio.set_volume(vol / 100.0);
-                        }
-                        ui.label(RichText::new("Vol").size(11.0).color(TEXT_MUTED));
-
-                        let can_control = self.has_controls();
-                        if can_control {
-                            if ui.add(egui::Button::new(RichText::new("⏭").size(16.0)).fill(Color32::TRANSPARENT)).clicked() {
-                                self.next_track();
-                            }
-
-                            let play_icon = if self.is_playing { "⏸" } else { "▶" };
-                            if ui.add(egui::Button::new(RichText::new(play_icon).strong().size(18.0)).fill(Color32::TRANSPARENT)).clicked() {
-                                self.is_playing = !self.is_playing;
-                                if self.is_playing {
-                                    self.audio.resume();
-                                    if let Some(ref rt) = self.realtime {
-                                        rt.send(SyncData::Play { time: Some(self.audio.get_time_sec()) });
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let mut vol = self.audio.get_volume() * 100.0;
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().slider_width = 75.0;
+                                    if ui
+                                        .add(egui::Slider::new(&mut vol, 0.0_f32..=100.0_f32).text("").show_value(false))
+                                        .changed()
+                                    {
+                                        self.audio.set_volume(vol / 100.0);
                                     }
-                                } else {
-                                    self.audio.pause();
-                                    if let Some(ref rt) = self.realtime {
-                                        rt.send(SyncData::Pause);
+                                });
+                                ui.label(RichText::new("Vol").size(11.0).color(TEXT_MUTED));
+
+                                let can_control = self.has_controls();
+                                if can_control {
+                                    if ui.add(egui::Button::new(RichText::new("⏭").size(16.0)).fill(Color32::TRANSPARENT)).clicked() {
+                                        self.next_track();
+                                    }
+
+                                    let play_icon = if self.is_playing { "⏸" } else { "▶" };
+                                    if ui.add(egui::Button::new(RichText::new(play_icon).strong().size(18.0)).fill(Color32::TRANSPARENT)).clicked() {
+                                        self.is_playing = !self.is_playing;
+                                        if self.is_playing {
+                                            self.audio.resume();
+                                            if let Some(ref rt) = self.realtime {
+                                                rt.send(SyncData::Play { time: Some(self.audio.get_time_sec()) });
+                                            }
+                                        } else {
+                                            self.audio.pause();
+                                            if let Some(ref rt) = self.realtime {
+                                                rt.send(SyncData::Pause);
+                                            }
+                                        }
+                                        self.sync_discord_presence(true);
+                                    }
+
+                                    if ui.add(egui::Button::new(RichText::new("⏮").size(16.0)).fill(Color32::TRANSPARENT)).clicked() {
+                                        self.prev_track();
                                     }
                                 }
-                                self.sync_discord_presence(true);
-                            }
+                            });
+                        });
 
-                            if ui.add(egui::Button::new(RichText::new("⏮").size(16.0)).fill(Color32::TRANSPARENT)).clicked() {
-                                self.prev_track();
+                        ui.add_space(10.0);
+
+                        // Full-width aligned playback head
+                        let dur_sec = self.track_duration_sec.max(1.0);
+                        let current_sec = self.audio.get_time_sec().clamp(0.0, dur_sec);
+                        let mut seek_pos = self.seeking_pos.unwrap_or(current_sec);
+                        let can_control = self.has_controls();
+
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(format_duration(seek_pos)).size(11.0).color(TEXT_MUTED));
+                            let slider_w = (ui.available_width() - 48.0).max(120.0);
+                            let slider_resp = ui
+                                .scope(|ui| {
+                                    ui.spacing_mut().slider_width = slider_w;
+                                    ui.add_enabled(
+                                        can_control,
+                                        egui::Slider::new(&mut seek_pos, 0.0_f64..=dur_sec)
+                                            .show_value(false)
+                                            .trailing_fill(true),
+                                    )
+                                })
+                                .inner;
+                            if can_control {
+                                if slider_resp.dragged() {
+                                    self.seeking_pos = Some(seek_pos);
+                                } else if slider_resp.drag_stopped() || slider_resp.changed() {
+                                    self.seeking_pos = None;
+                                    self.last_seek_time = Instant::now();
+                                    self.audio.seek(seek_pos);
+                                    if let Some(ref rt) = self.realtime {
+                                        rt.send(SyncData::Seek { time: seek_pos });
+                                    }
+                                    self.sync_discord_presence(true);
+                                }
+                            } else {
+                                self.seeking_pos = None;
                             }
-                        }
+                            ui.label(RichText::new(format_duration(dur_sec)).size(11.0).color(TEXT_MUTED));
+                        });
                     });
-                });
-
-                ui.add_space(6.0);
-
-                // Progress row
-                let dur_sec = self.track_duration_sec.max(1.0);
-                let current_sec = self.audio.get_time_sec().clamp(0.0, dur_sec);
-                let mut seek_pos = self.seeking_pos.unwrap_or(current_sec);
-                let can_control = self.has_controls();
-
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format_duration(seek_pos)).size(11.0).color(TEXT_MUTED));
-                    let slider_resp = ui.add_enabled(
-                        can_control,
-                        egui::Slider::new(&mut seek_pos, 0.0_f64..=dur_sec)
-                            .show_value(false)
-                            .trailing_fill(true),
-                    );
-                    if can_control {
-                        if slider_resp.dragged() {
-                            self.seeking_pos = Some(seek_pos);
-                        }
-                        if slider_resp.drag_stopped() {
-                            self.seeking_pos = None;
-                            self.last_seek_time = Instant::now();
-                            self.audio.seek(seek_pos);
-                            if let Some(ref rt) = self.realtime {
-                                rt.send(SyncData::Seek { time: seek_pos });
-                            }
-                            self.sync_discord_presence(true);
-                        }
-                    } else {
-                        self.seeking_pos = None;
-                    }
-                    ui.label(RichText::new(format_duration(dur_sec)).size(11.0).color(TEXT_MUTED));
                 });
             });
 
