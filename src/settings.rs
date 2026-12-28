@@ -1,19 +1,15 @@
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PlaybackMode {
     /// Downloads audio to %APPDATA%\SyncYTM\cache before playback.
     /// Instant seeking, zero mid-song buffering, and tighter room sync.
+    #[default]
     CachedDownload,
     /// Streams audio directly via yt-dlp URL without caching on disk.
     Streaming,
-}
-
-impl Default for PlaybackMode {
-    fn default() -> Self {
-        PlaybackMode::CachedDownload
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -55,13 +51,9 @@ impl Default for AppSettings {
 }
 
 pub fn app_root_dir() -> PathBuf {
-    if let Ok(appdata) = std::env::var("APPDATA") {
-        let dir = PathBuf::from(appdata).join("SyncYTM");
-        let _ = std::fs::create_dir_all(&dir);
-        return dir;
-    }
-    let fallback = PathBuf::from(".");
-    fallback
+    let dir = std::env::var("APPDATA").map_or_else(|_| PathBuf::from("."), |d| PathBuf::from(d).join("SyncYTM"));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
 }
 
 pub fn app_cache_dir() -> PathBuf {
@@ -70,110 +62,89 @@ pub fn app_cache_dir() -> PathBuf {
     dir
 }
 
+/// Replace a file in one step, so that a crash can't leave half of it behind.
+pub fn write_file(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, data)?;
+    std::fs::rename(&temporary, path)
+}
+
 fn settings_file_path() -> PathBuf {
     app_root_dir().join("settings.json")
 }
 
 pub fn load_settings() -> AppSettings {
-    let path = settings_file_path();
-    if let Ok(data) = std::fs::read_to_string(&path) {
-        if let Ok(parsed) = serde_json::from_str::<AppSettings>(&data) {
-            return parsed;
-        }
-    }
-    AppSettings::default()
+    std::fs::read_to_string(settings_file_path())
+        .ok()
+        .and_then(|data| serde_json::from_str(&data).ok())
+        .unwrap_or_default()
 }
 
 pub fn save_settings(settings: &AppSettings) {
-    let path = settings_file_path();
     if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(path, json);
+        if let Err(e) = write_file(&settings_file_path(), json.as_bytes()) {
+            eprintln!("[Settings] Could not save: {e}");
+        }
     }
 }
 
-/// Computes total size of the audio cache directory in bytes and file count.
+struct CachedFile {
+    path: PathBuf,
+    size: u64,
+    used: SystemTime,
+}
+
+/// Finished songs in the cache. Leaves out notes about them and downloads in progress.
+fn cached_songs() -> Vec<CachedFile> {
+    let Ok(entries) = std::fs::read_dir(app_cache_dir()) else { return Vec::new() };
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let (path, meta) = (entry.path(), entry.metadata().ok()?);
+            let unfinished = path.extension().and_then(|e| e.to_str()).is_none_or(|e| ["meta", "part", "ytdl", "tmp"].contains(&e));
+            (meta.is_file() && !unfinished).then(|| CachedFile {
+                path,
+                size: meta.len(),
+                used: meta.modified().unwrap_or(SystemTime::UNIX_EPOCH),
+            })
+        })
+        .collect()
+}
+
+/// Size in bytes and number of songs.
 pub fn cache_stats() -> (u64, usize) {
-    let dir = app_cache_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return (0, 0);
-    };
-    let mut total_bytes = 0u64;
-    let mut count = 0usize;
-    for entry in entries.flatten() {
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                total_bytes += meta.len();
-                let name = entry.file_name().to_string_lossy().to_string();
-                if !name.ends_with(".meta") {
-                    count += 1;
-                }
-            }
-        }
-    }
-    (total_bytes, count)
+    let songs = cached_songs();
+    (songs.iter().map(|s| s.size).sum(), songs.len())
 }
 
-/// Deletes all cached audio files and metadata.
+fn remove_song(path: &Path) -> bool {
+    // Fails while the song is playing, which is what we want.
+    let removed = std::fs::remove_file(path).is_ok();
+    if removed {
+        let _ = std::fs::remove_file(path.with_extension("meta"));
+    }
+    removed
+}
+
 pub fn clear_cache() {
-    let dir = app_cache_dir();
-    if let Ok(entries) = std::fs::read_dir(&dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let _ = std::fs::remove_file(path);
-            }
-        }
+    for song in cached_songs() {
+        remove_song(&song.path);
     }
 }
 
-/// Evicts oldest cached files if total cache size exceeds `max_cache_mb`.
+/// Remove the songs that were played longest ago until the cache fits.
 pub fn enforce_cache_limit(max_cache_mb: u64) {
-    let limit_bytes = max_cache_mb.saturating_mul(1024 * 1024);
-    if limit_bytes == 0 {
-        return;
-    }
-
-    let dir = app_cache_dir();
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return;
-    };
-
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut total_bytes = 0u64;
-
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                let len = meta.len();
-                total_bytes += len;
-                let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
-                files.push((path, len, modified));
-            }
-        }
-    }
-
-    if total_bytes <= limit_bytes {
-        return;
-    }
-
-    // Sort oldest first
-    files.sort_by_key(|(_, _, modified)| *modified);
-
-    for (path, len, _) in files {
-        if total_bytes <= limit_bytes {
+    let limit = max_cache_mb.saturating_mul(1024 * 1024);
+    let mut songs = cached_songs();
+    songs.sort_by_key(|s| s.used);
+    let mut total: u64 = songs.iter().map(|s| s.size).sum();
+    // Always keep the current song and the one fetched for after it.
+    for song in songs.iter().take(songs.len().saturating_sub(2)) {
+        if total <= limit {
             break;
         }
-        // Skip .meta files here; delete them alongside their audio file
-        if path.extension().and_then(|e| e.to_str()) == Some("meta") {
-            continue;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            total_bytes = total_bytes.saturating_sub(len);
-            if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                let meta_path = dir.join(format!("{}.meta", stem));
-                let _ = std::fs::remove_file(meta_path);
-            }
+        if remove_song(&song.path) {
+            total -= song.size;
         }
     }
 }

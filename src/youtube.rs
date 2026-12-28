@@ -1,10 +1,16 @@
 use crate::config::YOUTUBE_API_KEY;
 use crate::models::VideoItem;
 use crate::settings::{app_cache_dir, enforce_cache_limit, PlaybackMode};
+use crate::sync::queue::is_video_id;
+use crate::thumbnails::thumbnail_url;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
+
+/// YouTube's audio links work for about six hours.
+const LINK_LIFETIME: Duration = Duration::from_secs(4 * 3600);
 
 #[derive(Debug, Clone)]
 struct VideoDetails {
@@ -22,170 +28,145 @@ struct InfinitePoolState {
     last_fetched_at: Option<Instant>,
 }
 
+struct AudioLink {
+    url: String,
+    duration: f64,
+    found_at: Instant,
+}
+
 pub struct YoutubeService {
-    yt_dlp_path: PathBuf,
     client: reqwest::Client,
     details_cache: Mutex<HashMap<String, VideoDetails>>,
     infinite_pool: Mutex<InfinitePoolState>,
+    links: Mutex<HashMap<String, AudioLink>>,
+    /// One lock per song being fetched, so that it isn't downloaded twice at once.
+    fetching: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+}
+
+/// Run yt-dlp and return what it printed.
+async fn yt_dlp(args: Vec<String>) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let program = crate::deps::find_yt_dlp().ok_or("yt-dlp isn’t installed yet")?;
+        let output = crate::deps::create_command(&program)
+            .args(["--no-warnings", "--socket-timeout", "15", "--encoding", "utf-8"])
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| format!("Could not start yt-dlp: {e}"))?;
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        // A playlist with a few unavailable videos counts as failed but still lists the others.
+        if output.status.success() || (args.iter().any(|a| a == "--flat-playlist") && !text.trim().is_empty()) {
+            Ok(text)
+        } else {
+            let error = String::from_utf8_lossy(&output.stderr);
+            Err(error.lines().last().unwrap_or("yt-dlp failed").trim_start_matches("ERROR: ").to_string())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn parse_flat_playlist(text: &str) -> Vec<VideoItem> {
+    text.lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter_map(|v| {
+            let id = v["id"].as_str().filter(|id| id.len() == 11 && is_video_id(id))?.to_string();
+            let title = v["title"].as_str().unwrap_or("Untitled").to_string();
+            if title == "[Private video]" || title == "[Deleted video]" {
+                return None;
+            }
+            Some(VideoItem {
+                title,
+                channel: v["uploader"].as_str().or_else(|| v["channel"].as_str()).unwrap_or("").to_string(),
+                thumbnail: Some(thumbnail_url(&id)),
+                duration_sec: v["duration"].as_f64(),
+                id,
+                ..Default::default()
+            })
+        })
+        .collect()
 }
 
 impl YoutubeService {
     pub fn new() -> Self {
-        let yt_dlp_path = crate::deps::find_yt_dlp().unwrap_or_else(|| PathBuf::from("yt-dlp"));
+        let client = crate::util::http();
         Self {
-            yt_dlp_path,
-            client: reqwest::Client::new(),
-            details_cache: Mutex::new(HashMap::new()),
-            infinite_pool: Mutex::new(InfinitePoolState::default()),
+            client,
+            details_cache: Mutex::default(),
+            infinite_pool: Mutex::default(),
+            links: Mutex::default(),
+            fetching: Mutex::default(),
         }
     }
 
-    fn get_yt_dlp(&self) -> PathBuf {
-        crate::deps::find_yt_dlp().unwrap_or_else(|| self.yt_dlp_path.clone())
-    }
-
-    /// Resolves audio source (local cached file path or direct stream URL) according to `mode`.
-    pub async fn resolve_or_download_audio(
-        &self,
-        video_id: &str,
-        mode: PlaybackMode,
-        max_cache_mb: u64,
-    ) -> Result<(String, f64), String> {
-        match mode {
-            PlaybackMode::Streaming => self.resolve_audio_url(video_id).await,
-            PlaybackMode::CachedDownload => {
-                self.download_or_get_cached(video_id, max_cache_mb).await
+    /// Something ffmpeg can open for this video, and its length in seconds (0 if unknown).
+    /// `fresh` skips copies fetched earlier, because the last one didn't play.
+    pub async fn audio(&self, video_id: &str, mode: PlaybackMode, max_cache_mb: u64, fresh: bool) -> Result<(String, f64), String> {
+        if !is_video_id(video_id) {
+            return Err("Not a YouTube video".into());
+        }
+        let lock = self.fetching.lock().await.entry(video_id.to_string()).or_default().clone();
+        let result = {
+            let _guard = lock.lock().await;
+            match mode {
+                PlaybackMode::Streaming => self.stream(video_id, fresh).await,
+                PlaybackMode::CachedDownload => self.download(video_id, max_cache_mb, fresh).await,
             }
-        }
-    }
-
-    async fn download_or_get_cached(
-        &self,
-        video_id: &str,
-        max_cache_mb: u64,
-    ) -> Result<(String, f64), String> {
-        let safe_id = safe_cache_key(video_id);
-        let cache_dir = app_cache_dir();
-
-        // 1. Check if already cached on disk
-        if let Some((path, dur)) = find_cached_audio(&cache_dir, &safe_id) {
-            return Ok((path, dur));
-        }
-
-        // 2. Download via yt-dlp into cache_dir
-        let yt_dlp = self.get_yt_dlp();
-        let target_url = if video_id.starts_with("http") {
-            video_id.to_string()
-        } else {
-            format!("https://www.youtube.com/watch?v={}", video_id)
         };
-        let out_template = cache_dir
-            .join(format!("{}.%(ext)s", safe_id))
-            .to_string_lossy()
-            .to_string();
-
-        let (filepath, duration_sec) = tokio::task::spawn_blocking(move || {
-            let output = crate::deps::create_command(&yt_dlp)
-                .args([
-                    "-f",
-                    "ba/b",
-                    "--no-playlist",
-                    "--no-warnings",
-                    "--no-simulate",
-                    "-o",
-                    &out_template,
-                    "--print",
-                    "duration",
-                    "--print",
-                    "after_move:filepath",
-                    &target_url,
-                ])
-                .output()
-                .map_err(|e| format!("Failed to run yt-dlp download: {}", e))?;
-
-            if !output.status.success() {
-                let err = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("yt-dlp download error: {}", err.trim()));
-            }
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let lines: Vec<&str> = stdout
-                .lines()
-                .map(|l| l.trim())
-                .filter(|l| !l.is_empty())
-                .collect();
-
-            let (dur, path_str) = if lines.len() >= 2 {
-                let dur = lines[lines.len() - 2].parse::<f64>().unwrap_or(240.0);
-                (dur, lines[lines.len() - 1].to_string())
-            } else if lines.len() == 1 {
-                (240.0, lines[0].to_string())
-            } else {
-                return Err("yt-dlp did not return downloaded file path".to_string());
-            };
-
-            if !std::path::Path::new(&path_str).is_file() {
-                return Err(format!("Downloaded file not found: {}", path_str));
-            }
-
-            // Persist duration sidecar for instant future cache hits
-            let meta_path = cache_dir.join(format!("{}.meta", safe_id));
-            let _ = std::fs::write(meta_path, format!("{:.3}", dur));
-
-            enforce_cache_limit(max_cache_mb);
-
-            Ok((path_str, dur))
-        })
-        .await
-        .map_err(|e| format!("Task join error: {}", e))??;
-
-        Ok((filepath, duration_sec))
+        self.fetching.lock().await.retain(|_, l| Arc::strong_count(l) > 1);
+        result
     }
 
-    /// Extract direct audio stream URL and duration in seconds from YouTube video ID or URL
-    pub async fn resolve_audio_url(&self, video_id: &str) -> Result<(String, f64), String> {
-        let yt_dlp = self.get_yt_dlp();
-        let target_url = if video_id.starts_with("http") {
-            video_id.to_string()
-        } else {
-            format!("https://www.youtube.com/watch?v={}", video_id)
-        };
-
-        tokio::task::spawn_blocking(move || {
-            let output = crate::deps::create_command(&yt_dlp)
-                .args(["--print", "%(duration)s", "-g", "-f", "ba/b", "--no-warnings", &target_url])
-                .output()
-                .map_err(|e| format!("Failed to run yt-dlp: {}", e))?;
-
-            if !output.status.success() {
-                let err = String::from_utf8_lossy(&output.stderr);
-                return Err(format!("yt-dlp resolution error: {}", err.trim()));
+    async fn stream(&self, video_id: &str, fresh: bool) -> Result<(String, f64), String> {
+        {
+            let mut links = self.links.lock().await;
+            links.retain(|_, l| l.found_at.elapsed() < LINK_LIFETIME);
+            if let Some(link) = links.get(video_id).filter(|_| !fresh) {
+                return Ok((link.url.clone(), link.duration));
             }
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let mut lines = stdout.lines().filter(|l| !l.trim().is_empty());
-            
-            let first = lines.next().unwrap_or("").trim();
-            let second = lines.next().unwrap_or("").trim();
-
-            let (duration_sec, url) = if !second.is_empty() {
-                let dur = first.parse::<f64>().unwrap_or(240.0);
-                (dur, second.to_string())
-            } else {
-                (240.0, first.to_string())
-            };
-
-            if url.is_empty() {
-                Err("Empty audio URL from yt-dlp".to_string())
-            } else {
-                Ok((url, duration_sec))
+        }
+        let args = ["--print", "duration", "-g", "-f", "ba/b", "--no-playlist", "--", &watch_url(video_id)];
+        let text = yt_dlp(args.map(str::to_string).to_vec()).await?;
+        let mut duration = 0.0;
+        let mut url = None;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with("http") {
+                url = url.or_else(|| Some(line.to_string()));
+            } else if let Ok(d) = line.parse() {
+                duration = d;
             }
-        })
-        .await
-        .map_err(|e| format!("Task join error: {}", e))?
+        }
+        let url = url.ok_or("yt-dlp returned no audio")?;
+        let link = AudioLink { url: url.clone(), duration, found_at: Instant::now() };
+        self.links.lock().await.insert(video_id.to_string(), link);
+        Ok((url, duration))
     }
 
-    /// Search YouTube videos by keyword (tries YouTube Data API v3 first, falls back to yt-dlp)
+    async fn download(&self, video_id: &str, max_cache_mb: u64, fresh: bool) -> Result<(String, f64), String> {
+        let dir = app_cache_dir();
+        if let Some((path, duration)) = find_cached_audio(&dir, video_id) {
+            if !fresh {
+                // Marks it as recently used, so that it is among the last to be cleaned up.
+                if let Ok(file) = std::fs::File::options().append(true).open(&path) {
+                    let _ = file.set_modified(std::time::SystemTime::now());
+                }
+                return Ok((path, duration));
+            }
+            let _ = std::fs::remove_file(path);
+        }
+        let output = dir.join(format!("{video_id}.%(ext)s")).to_string_lossy().into_owned();
+        let args = [
+            "-f", "ba/b", "--no-playlist", "--no-simulate", "--no-mtime", "-o", &output,
+            "--print", "duration", "--print", "after_move:filepath", "--", &watch_url(video_id),
+        ];
+        let text = yt_dlp(args.map(str::to_string).to_vec()).await?;
+        let duration = text.lines().find_map(|l| l.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        let _ = std::fs::write(dir.join(format!("{video_id}.meta")), format!("{duration:.3}"));
+        let (path, _) = find_cached_audio(&dir, video_id).ok_or("The downloaded song is missing")?;
+        tokio::task::spawn_blocking(move || enforce_cache_limit(max_cache_mb));
+        Ok((path, duration))
+    }
+
     pub async fn search(&self, query: &str) -> Result<Vec<VideoItem>, String> {
         if query.trim().is_empty() {
             return Ok(Vec::new());
@@ -246,118 +227,19 @@ impl YoutubeService {
     }
 
     async fn search_yt_dlp(&self, query: &str) -> Result<Vec<VideoItem>, String> {
-        let yt_dlp = self.get_yt_dlp();
-        let search_arg = format!("ytsearch10:{}", query);
-
-        tokio::task::spawn_blocking(move || {
-            let output = crate::deps::create_command(&yt_dlp)
-                .args(["--dump-json", "--flat-playlist", "--no-warnings", &search_arg])
-                .output()
-                .map_err(|e| format!("Failed to run yt-dlp search: {}", e))?;
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let mut results = Vec::new();
-            for line in stdout.lines() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                    let id = v["id"].as_str().unwrap_or("").to_string();
-                    let title = v["title"].as_str().unwrap_or("").to_string();
-                    let channel = v["uploader"].as_str()
-                        .or_else(|| v["channel"].as_str())
-                        .unwrap_or("Unknown")
-                        .to_string();
-                    let thumbnail = v["thumbnail"]
-                        .as_str()
-                        .or_else(|| {
-                            v["thumbnails"]
-                                .as_array()
-                                .and_then(|arr| arr.last())
-                                .and_then(|t| t["url"].as_str())
-                        })
-                        .map(|s| s.to_string())
-                        .or_else(|| {
-                            if !id.is_empty() {
-                                Some(format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", id))
-                            } else {
-                                None
-                            }
-                        });
-                    let duration_sec = v["duration"].as_f64();
-
-                    if !id.is_empty() {
-                        results.push(VideoItem {
-                            id,
-                            title,
-                            channel,
-                            thumbnail,
-                            queue_item_id: None,
-                            duration_sec,
-                            added_by_infinite: None,
-                        });
-                    }
-                }
-            }
-            Ok(results)
-        })
-        .await
-        .map_err(|e| format!("Task join error: {}", e))?
+        let query = format!("ytsearch15:{query}");
+        let text = yt_dlp(vec!["--dump-json".into(), "--flat-playlist".into(), "--".into(), query]).await?;
+        Ok(parse_flat_playlist(&text))
     }
 
-    /// Fetch all video items from a YouTube or YouTube Music playlist
-    pub async fn fetch_playlist(&self, playlist_url: &str) -> Result<Vec<VideoItem>, String> {
-        let yt_dlp = self.get_yt_dlp();
-        let url = playlist_url.to_string();
-
-        tokio::task::spawn_blocking(move || {
-            let output = crate::deps::create_command(&yt_dlp)
-                .args(["--dump-json", "--flat-playlist", "--no-warnings", &url])
-                .output()
-                .map_err(|e| format!("Failed to run yt-dlp playlist extraction: {}", e))?;
-
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let mut results = Vec::new();
-            for line in stdout.lines() {
-                if let Ok(v) = serde_json::from_str::<serde_json::Value>(line) {
-                    let id = v["id"].as_str().unwrap_or("").to_string();
-                    let title = v["title"].as_str().unwrap_or("").to_string();
-                    let channel = v["uploader"].as_str()
-                        .or_else(|| v["channel"].as_str())
-                        .unwrap_or("Unknown")
-                        .to_string();
-                    let thumbnail = v["thumbnail"]
-                        .as_str()
-                        .or_else(|| {
-                            v["thumbnails"]
-                                .as_array()
-                                .and_then(|arr| arr.last())
-                                .and_then(|t| t["url"].as_str())
-                        })
-                        .map(|s| s.to_string())
-                        .or_else(|| {
-                            if !id.is_empty() {
-                                Some(format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", id))
-                            } else {
-                                None
-                            }
-                        });
-                    let duration_sec = v["duration"].as_f64();
-
-                    if !id.is_empty() {
-                        results.push(VideoItem {
-                            id,
-                            title,
-                            channel,
-                            thumbnail,
-                            queue_item_id: None,
-                            duration_sec,
-                            added_by_infinite: None,
-                        });
-                    }
-                }
-            }
-            Ok(results)
-        })
-        .await
-        .map_err(|e| format!("Task join error: {}", e))?
+    /// Everything in a playlist, or the single video of an ordinary link.
+    pub async fn fetch_link(&self, link: &Link) -> Result<Vec<VideoItem>, String> {
+        let url = match link {
+            Link::Video(id) => watch_url(id),
+            Link::Playlist(id) => format!("https://www.youtube.com/playlist?list={id}"),
+        };
+        let text = yt_dlp(vec!["--dump-json".into(), "--flat-playlist".into(), "--".into(), url]).await?;
+        Ok(parse_flat_playlist(&text))
     }
 
     async fn fetch_video_details_batch(&self, video_ids: &[String]) -> HashMap<String, VideoDetails> {
@@ -679,7 +561,8 @@ fn strip_bracketed_noise(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut depth_paren = 0usize;
     let mut depth_brack = 0usize;
-    let lower = input.to_lowercase();
+    // Keeps byte positions the same as in `input`, which `to_lowercase` doesn't.
+    let lower = input.to_ascii_lowercase();
     let bytes = input.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -1032,64 +915,88 @@ fn score_candidate(candidate: &VideoItem, details: Option<&VideoDetails>, profil
     score
 }
 
-fn safe_cache_key(video_id: &str) -> String {
-    let trimmed = video_id.trim();
-    // If a full YouTube URL was passed, try extracting v=
-    let raw = if let Some(idx) = trimmed.find("v=") {
-        let rest = &trimmed[idx + 2..];
-        rest.split('&').next().unwrap_or(trimmed)
-    } else {
-        trimmed
-    };
-    let clean: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if clean.is_empty() {
-        "track".to_string()
-    } else {
-        clean
-    }
+fn watch_url(video_id: &str) -> String {
+    format!("https://www.youtube.com/watch?v={video_id}")
 }
 
-fn find_cached_audio(cache_dir: &std::path::Path, safe_id: &str) -> Option<(String, f64)> {
-    let entries = std::fs::read_dir(cache_dir).ok()?;
-    let prefix = format!("{}.", safe_id);
+fn find_cached_audio(dir: &Path, video_id: &str) -> Option<(String, f64)> {
+    let path = std::fs::read_dir(dir).ok()?.flatten().map(|e| e.path()).find(|path| {
+        let extension = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        // `abc.webm.part` has the stem `abc.webm`, so unfinished downloads never match.
+        path.file_stem().and_then(|s| s.to_str()) == Some(video_id)
+            && !["", "meta", "part", "ytdl", "tmp"].contains(&extension)
+            && path.metadata().is_ok_and(|m| m.is_file() && m.len() > 0)
+    })?;
+    let duration = std::fs::read_to_string(path.with_extension("meta")).ok().and_then(|s| s.trim().parse().ok());
+    Some((path.to_string_lossy().into_owned(), duration.unwrap_or(0.0)))
+}
 
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if !name.starts_with(&prefix) {
-            continue;
-        }
-        if name.ends_with(".meta") || name.ends_with(".part") || name.ends_with(".ytdl") {
-            continue;
-        }
-        if let Ok(meta) = entry.metadata() {
-            if meta.len() == 0 {
-                continue;
-            }
-        }
+#[derive(Debug, Clone, PartialEq)]
+pub enum Link {
+    Video(String),
+    Playlist(String),
+}
 
-        let meta_path = cache_dir.join(format!("{}.meta", safe_id));
-        let duration = std::fs::read_to_string(meta_path)
-            .ok()
-            .and_then(|s| s.trim().parse::<f64>().ok())
-            .unwrap_or(240.0);
+/// Recognise a pasted YouTube link. Playlist links to a mix are treated as the single video,
+/// because mixes are endless and different for everyone.
+pub fn parse_link(text: &str) -> Option<Link> {
+    let text = text.trim();
+    let url = url::Url::parse(text).or_else(|_| url::Url::parse(&format!("https://{text}"))).ok()?;
+    let host = url.host_str()?.trim_start_matches("www.").trim_start_matches("m.").trim_start_matches("music.");
+    if !["youtube.com", "youtu.be", "youtube-nocookie.com"].contains(&host) {
+        return None;
+    }
+    let query = |name: &str| url.query_pairs().find(|(k, _)| k == name).map(|(_, v)| v.into_owned());
+    let valid = |id: &str| !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if let Some(list) = query("list").filter(|l| valid(l) && !l.starts_with("RD") && l != "WL" && l != "LL") {
+        return Some(Link::Playlist(list));
+    }
+    let mut path = url.path_segments()?;
+    let first = path.next().unwrap_or("");
+    let id = match first {
+        _ if host == "youtu.be" => Some(first.to_string()),
+        "shorts" | "live" | "embed" => path.next().map(str::to_string),
+        _ => query("v"),
+    };
+    id.filter(|id| id.len() == 11 && is_video_id(id)).map(Link::Video)
+}
 
-        return Some((path.to_string_lossy().to_string(), duration));
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recognises_links() {
+        let video = Some(Link::Video("dQw4w9WgXcQ".into()));
+        for text in [
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=10",
+            "youtu.be/dQw4w9WgXcQ?si=x",
+            "https://music.youtube.com/watch?v=dQw4w9WgXcQ&list=RDAMVMdQw4w9WgXcQ",
+            "https://youtube.com/shorts/dQw4w9WgXcQ",
+        ] {
+            assert_eq!(parse_link(text), video, "{text}");
+        }
+        assert_eq!(parse_link("https://www.youtube.com/watch?v=dQw4w9WgXcQ&list=PLabc_1"), Some(Link::Playlist("PLabc_1".into())));
+        for text in ["never gonna give you up", "https://evil.test/watch?v=dQw4w9WgXcQ", "https://youtube.com/watch?v=short"] {
+            assert_eq!(parse_link(text), None, "{text}");
+        }
     }
 
-    None
+    #[test]
+    fn titles_whose_length_changes_in_lower_case_are_safe() {
+        assert_eq!(strip_bracketed_noise("İİİ é (Official Video) é"), "İİİ é é");
+        assert_eq!(strip_bracketed_noise("Song [Lyrics] (Live)"), "Song (Live)");
+    }
+
+    #[test]
+    fn unfinished_downloads_are_not_played() {
+        let dir = std::env::temp_dir().join(format!("syncytm-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dQw4w9WgXcQ.webm.part"), "x").unwrap();
+        std::fs::write(dir.join("dQw4w9WgXcQ.meta"), "12.5").unwrap();
+        assert!(find_cached_audio(&dir, "dQw4w9WgXcQ").is_none());
+        std::fs::write(dir.join("dQw4w9WgXcQ.webm"), "x").unwrap();
+        assert_eq!(find_cached_audio(&dir, "dQw4w9WgXcQ").unwrap().1, 12.5);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

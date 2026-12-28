@@ -3,6 +3,7 @@ use std::ffi::OsStr;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 /// Creates a `std::process::Command` configured to never spawn a console window on Windows.
 pub fn create_command<S: AsRef<OsStr>>(program: S) -> Command {
@@ -41,6 +42,16 @@ fn test_executable(name: &str, args: &[&str]) -> bool {
 
 /// Attempts to locate `yt-dlp` executable.
 pub fn find_yt_dlp() -> Option<PathBuf> {
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(path) = FOUND.get().filter(|p| p.is_file() || p.components().count() == 1) {
+        return Some(path.clone());
+    }
+    let path = locate_yt_dlp()?;
+    let _ = FOUND.set(path.clone());
+    Some(path)
+}
+
+fn locate_yt_dlp() -> Option<PathBuf> {
     // 1. Next to current executable
     if let Ok(exe_dir) = std::env::current_exe().map(|p| p.parent().unwrap_or(Path::new("")).to_path_buf()) {
         let candidate = exe_dir.join("yt-dlp.exe");
@@ -78,6 +89,16 @@ pub fn find_yt_dlp() -> Option<PathBuf> {
 
 /// Attempts to locate `ffmpeg` executable.
 pub fn find_ffmpeg() -> Option<PathBuf> {
+    static FOUND: OnceLock<PathBuf> = OnceLock::new();
+    if let Some(path) = FOUND.get().filter(|p| p.is_file() || p.components().count() == 1) {
+        return Some(path.clone());
+    }
+    let path = locate_ffmpeg()?;
+    let _ = FOUND.set(path.clone());
+    Some(path)
+}
+
+fn locate_ffmpeg() -> Option<PathBuf> {
     // 1. FFMPEG_PATH environment variable
     if let Ok(p) = std::env::var("FFMPEG_PATH") {
         let path = PathBuf::from(p);

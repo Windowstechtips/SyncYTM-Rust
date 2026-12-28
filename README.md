@@ -37,7 +37,7 @@ This is the Rust rewrite of the original app. The goal was simple: ditch the hea
 ## Features
 
 - **Synced playback** – everyone in the room is synced within 0.5-1 second
-- **Native and lightweight** – pure rust without any chromium, Expect RAM usage of 100mb or less
+- **Native and lightweight** – pure rust without any chromium, expect about 15-20 MB of RAM, plus about 5 MB for ffmpeg while a song plays
 - **Discord Rich Presence** – show what you're listening to on your profile
 - **Clean UI** – simple interface built with egui
 
@@ -51,7 +51,7 @@ SyncYTM relies on [yt-dlp](https://github.com/yt-dlp/yt-dlp) and [FFmpeg](https:
 
 | Component          | Crate                                                            |
 | ------------------ | ---------------------------------------------------------------- |
-| UI                 | [`eframe` / `egui`](https://github.com/emilk/egui)               |
+| UI                 | [`egui`](https://github.com/emilk/egui), drawn without a GPU driver|
 | Async runtime      | [`tokio`](https://tokio.rs)                                      |
 | Networking         | `reqwest`, `tokio-tungstenite`                                   |
 | Audio              | [`cpal`](https://github.com/RustAudio/cpal)                      |

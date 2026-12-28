@@ -1,656 +1,458 @@
-use crate::config::{SUPABASE_ANON_KEY, SUPABASE_URL};
+//! Supabase Realtime: room messages, who is here, and staying connected.
+
+use crate::config::{supabase_key, supabase_url};
 use crate::models::{PeerInfo, SyncData, UserSession};
+use crate::sync::queue::random_token;
 use futures_util::{SinkExt, StreamExt};
-use serde_json::json;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
+use serde_json::{json, Map, Value};
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use tokio::time::{sleep, Duration};
+use tokio::sync::mpsc;
+use tokio::time::{sleep, timeout, Duration, Instant};
 use tokio_tungstenite::connect_async;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-#[allow(dead_code)]
+pub const PROTOCOL_VERSION: u32 = 2;
+const GLOBAL_TOPIC: &str = "realtime:public:rooms_global";
+const HEARTBEAT: Duration = Duration::from_secs(15);
+/// With no traffic at all for this long (heartbeats are answered), the connection is dead.
+const SILENCE_LIMIT: Duration = Duration::from_secs(35);
+
 #[derive(Debug, Clone)]
+pub struct Sender {
+    pub id: String,
+    pub email: String,
+    pub name: String,
+}
+
+#[derive(Debug)]
 pub enum RealtimeEvent {
     Connected,
     Disconnected,
-    Broadcast {
-        sender_id: String,
-        sender_email: String,
-        sender_name: String,
-        data: Box<SyncData>,
-    },
-    PeersUpdated(Vec<PeerInfo>),
+    /// `at` is when it arrived.
+    Message { sender: Sender, data: Box<SyncData>, at: f64 },
+    /// `other_session_leads`: this person also has the room open somewhere newer.
+    Peers { peers: Vec<PeerInfo>, other_session_leads: bool },
 }
 
+type Socket = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+fn socket_url() -> String {
+    let base = supabase_url().replacen("http", "ws", 1);
+    format!("{base}/realtime/v1/websocket?apikey={}&vsn=1.0.0", supabase_key())
+}
+
+async fn connect() -> Result<Socket, String> {
+    match timeout(Duration::from_secs(10), connect_async(socket_url())).await {
+        Ok(Ok((socket, _))) => Ok(socket),
+        Ok(Err(e)) => Err(e.to_string()),
+        Err(_) => Err("timed out".into()),
+    }
+}
+
+fn join_message(topic: &str, key: Option<&str>, reference: &str) -> Value {
+    let mut presence = json!({ "enabled": true });
+    if let Some(key) = key {
+        presence["key"] = json!(key);
+    }
+    json!({
+        "topic": topic, "event": "phx_join", "ref": reference, "join_ref": reference,
+        "payload": { "config": {
+            "broadcast": { "self": false, "ack": false }, "presence": presence,
+            "postgres_changes": [], "private": false
+        } }
+    })
+}
+
+fn track_message(topic: &str, join_ref: &str, reference: u64, meta: &Value) -> Value {
+    json!({
+        "topic": topic, "event": "presence", "ref": reference.to_string(), "join_ref": join_ref,
+        "payload": { "type": "presence", "event": "track", "payload": meta }
+    })
+}
+
+async fn send_json(socket: &mut Socket, value: &Value) -> Result<(), ()> {
+    socket.send(Message::Text(value.to_string())).await.map_err(|_| ())
+}
+
+/// Presence as Phoenix defines it: each person may have several connections ("metas").
+#[derive(Default)]
+struct Presence {
+    entries: HashMap<String, Vec<Value>>,
+}
+
+impl Presence {
+    fn metas(value: &Value) -> Vec<Value> {
+        value["metas"].as_array().or_else(|| value.as_array()).cloned().unwrap_or_default()
+    }
+
+    fn replace(&mut self, state: &Map<String, Value>) {
+        self.entries = state.iter().map(|(k, v)| (k.clone(), Self::metas(v))).collect();
+    }
+
+    /// Someone updating their details arrives as a join of the new entry and a leave of the
+    /// old one, so a leave may only remove the connection it names.
+    fn apply(&mut self, payload: &Value) {
+        let reference = |m: &Value| m["phx_ref"].as_str().map(str::to_string);
+        if let Some(joins) = payload["joins"].as_object() {
+            for (key, value) in joins {
+                let list = self.entries.entry(key.clone()).or_default();
+                for meta in Self::metas(value) {
+                    list.retain(|m| reference(m).is_none() || reference(m) != reference(&meta));
+                    list.push(meta);
+                }
+            }
+        }
+        if let Some(leaves) = payload["leaves"].as_object() {
+            for (key, value) in leaves {
+                let gone: HashSet<Option<String>> = Self::metas(value).iter().map(reference).collect();
+                if let Some(list) = self.entries.get_mut(key) {
+                    list.retain(|m| !gone.contains(&reference(m)));
+                    if list.is_empty() {
+                        self.entries.remove(key);
+                    }
+                }
+            }
+        }
+    }
+
+    fn joined_at(meta: &Value) -> f64 {
+        meta["joined_at"].as_f64().unwrap_or(0.0)
+    }
+
+    fn peers(&self, my_id: &str) -> Vec<PeerInfo> {
+        let mut peers: Vec<PeerInfo> = self
+            .entries
+            .iter()
+            .filter(|(key, metas)| key.as_str() != my_id && !metas.is_empty())
+            .map(|(key, metas)| {
+                let newest = metas.iter().max_by(|a, b| Self::joined_at(a).total_cmp(&Self::joined_at(b)));
+                let text = |name: &str| {
+                    newest.and_then(|m| m[name].as_str()).filter(|s| !s.is_empty() && *s != "Unknown").map(str::to_string)
+                };
+                let email = text("user_email").unwrap_or_else(|| key.clone());
+                let username = text("username").unwrap_or_else(|| email.split('@').next().unwrap_or("Guest").to_string());
+                PeerInfo { peer_id: key.clone(), user_email: email, username }
+            })
+            .collect();
+        peers.sort_by(|a, b| a.username.to_lowercase().cmp(&b.username.to_lowercase()).then(a.peer_id.cmp(&b.peer_id)));
+        peers
+    }
+
+    fn other_session_leads(&self, my_id: &str, session: &str, joined_at: f64) -> bool {
+        self.entries.get(my_id).is_some_and(|metas| {
+            metas.iter().any(|m| m["session"].as_str().is_some_and(|s| s != session) && Self::joined_at(m) > joined_at)
+        })
+    }
+}
+
+type Outgoing = (SyncData, Option<String>);
+
+/// One room's connection. Leaves the room when dropped.
 pub struct RealtimeClient {
-    tx_outgoing: crossbeam_channel::Sender<SyncData>,
-    rx_incoming: crossbeam_channel::Receiver<RealtimeEvent>,
-    is_connected: Arc<std::sync::atomic::AtomicBool>,
-    is_running: Arc<std::sync::atomic::AtomicBool>,
-    abort_handle: tokio::task::AbortHandle,
+    tx: mpsc::UnboundedSender<Outgoing>,
+    rx: crossbeam_channel::Receiver<RealtimeEvent>,
+    live: Arc<AtomicBool>,
 }
 
 impl RealtimeClient {
     pub fn new(room_id: String, user: UserSession) -> Self {
-        let (tx_out, rx_out) = crossbeam_channel::unbounded::<SyncData>();
-        let (tx_in, rx_in) = crossbeam_channel::unbounded::<RealtimeEvent>();
-        let is_connected = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let is_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-
-        let is_conn_clone = is_connected.clone();
-        let is_run_clone = is_running.clone();
-
-        let handle = tokio::spawn(async move {
-            Self::run_connection_loop(room_id, user, rx_out, tx_in, is_conn_clone, is_run_clone).await;
-        });
-
-        Self {
-            tx_outgoing: tx_out,
-            rx_incoming: rx_in,
-            is_connected,
-            is_running,
-            abort_handle: handle.abort_handle(),
-        }
+        let (tx, rx_out) = mpsc::unbounded_channel();
+        let (tx_in, rx) = crossbeam_channel::unbounded();
+        let live = Arc::new(AtomicBool::new(false));
+        tokio::spawn(run_room(room_id, user, rx_out, tx_in, live.clone()));
+        Self { tx, rx, live }
     }
 
-    pub fn close(&self) {
-        self.is_running.store(false, Ordering::Relaxed);
-        self.is_connected.store(false, Ordering::Relaxed);
-        self.abort_handle.abort();
-    }
-
-    pub fn send(&self, data: SyncData) {
-        let _ = self.tx_outgoing.send(data);
+    /// False when offline: a command that can't be delivered now must not arrive later.
+    pub fn send(&self, data: SyncData, target: Option<String>) -> bool {
+        self.live.load(Ordering::Acquire) && self.tx.send((data, target)).is_ok()
     }
 
     pub fn try_recv(&self) -> Option<RealtimeEvent> {
-        self.rx_incoming.try_recv().ok()
+        self.rx.try_recv().ok()
     }
+}
 
-    pub fn is_connected(&self) -> bool {
-        self.is_connected.load(Ordering::Relaxed)
-    }
+async fn run_room(
+    room_id: String,
+    user: UserSession,
+    mut rx_out: mpsc::UnboundedReceiver<Outgoing>,
+    tx: crossbeam_channel::Sender<RealtimeEvent>,
+    live: Arc<AtomicBool>,
+) {
+    let topic = format!("realtime:room:{room_id}");
+    let session = random_token();
+    let joined_at = crate::util::now_ms();
+    let meta = json!({
+        "user_email": user.email, "username": user.username,
+        "session": session, "joined_at": joined_at, "protocol": PROTOCOL_VERSION
+    });
+    let global_meta = json!({ "room_id": room_id, "user_id": user.id });
+    let mut failures = 0u32;
 
-    async fn run_connection_loop(
-        room_id: String,
-        user: UserSession,
-        rx_out: crossbeam_channel::Receiver<SyncData>,
-        tx_in: crossbeam_channel::Sender<RealtimeEvent>,
-        is_connected: Arc<std::sync::atomic::AtomicBool>,
-        is_running: Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let ws_url = format!(
-            "{}/realtime/v1/websocket?apikey={}&vsn=1.0.0",
-            SUPABASE_URL.replace("https://", "wss://"),
-            SUPABASE_ANON_KEY
-        );
-        let topic = format!("realtime:room:{}", room_id);
-        let global_topic = "realtime:public:rooms_global";
-        let ref_counter = Arc::new(AtomicU64::new(10));
-
-        while is_running.load(Ordering::Relaxed) {
-            let res = connect_async(&ws_url).await;
-            let (mut ws_stream, _) = match res {
-                Ok(stream) => stream,
-                Err(e) => {
-                    eprintln!("Realtime connection error: {}, retrying in 3s...", e);
-                    let _ = tx_in.send(RealtimeEvent::Disconnected);
-                    is_connected.store(false, Ordering::Relaxed);
-                    if !is_running.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    sleep(Duration::from_secs(3)).await;
-                    continue;
+    loop {
+        let mut socket = match connect().await {
+            Ok(socket) => socket,
+            Err(e) => {
+                eprintln!("[Realtime] Could not connect: {e}");
+                failures += 1;
+                // Give up waiting early if the room was left meanwhile.
+                if rx_out.is_closed() {
+                    return;
                 }
-            };
-
-            // 1. Join room channel with presence enabled
-            let join_msg = json!({
-                "topic": &topic,
-                "event": "phx_join",
-                "payload": {
-                    "config": {
-                        "broadcast": { "self": false, "ack": false },
-                        "presence": { "key": &user.id, "enabled": true },
-                        "postgres_changes": [],
-                        "private": false
-                    }
-                },
-                "ref": "1",
-                "join_ref": "1"
-            });
-
-            if let Err(e) = ws_stream.send(Message::Text(join_msg.to_string())).await {
-                eprintln!("Failed to join channel: {}", e);
-                if !is_running.load(Ordering::Relaxed) {
-                    break;
-                }
-                sleep(Duration::from_secs(2)).await;
+                sleep(Duration::from_secs(u64::from(failures.min(4)) * 2)).await;
                 continue;
             }
+        };
 
-            // 2. Track presence immediately (Supabase Realtime protocol)
-            let track_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-            let track_msg = json!({
-                "topic": &topic,
-                "event": "presence",
-                "payload": {
-                    "type": "presence",
-                    "event": "track",
-                    "payload": {
-                        "user_email": &user.email,
-                        "username": &user.username
+        let mut reference = 10u64;
+        let mut next_ref = || {
+            reference += 1;
+            reference
+        };
+        let mut presence = Presence::default();
+        let mut heartbeat = tokio::time::interval(HEARTBEAT);
+        let mut last_heard = Instant::now();
+        let _ = send_json(&mut socket, &join_message(&topic, Some(&user.id), "1")).await;
+        let _ = send_json(&mut socket, &join_message(GLOBAL_TOPIC, Some(&user.id), "2")).await;
+
+        loop {
+            tokio::select! {
+                _ = heartbeat.tick() => {
+                    if last_heard.elapsed() > SILENCE_LIMIT {
+                        break;
                     }
-                },
-                "ref": track_ref.to_string(),
-                "join_ref": "1"
-            });
-            let _ = ws_stream.send(Message::Text(track_msg.to_string())).await;
-
-            // 2b. Join global presence channel so the web client's Home page sees this room as active
-            let global_join_msg = json!({
-                "topic": global_topic,
-                "event": "phx_join",
-                "payload": {
-                    "config": {
-                        "broadcast": { "self": false, "ack": false },
-                        "presence": { "key": &user.id, "enabled": true },
-                        "postgres_changes": [],
-                        "private": false
+                    let beat = json!({ "topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": next_ref().to_string() });
+                    if send_json(&mut socket, &beat).await.is_err() {
+                        break;
                     }
-                },
-                "ref": "2",
-                "join_ref": "2"
-            });
-            let _ = ws_stream.send(Message::Text(global_join_msg.to_string())).await;
+                }
 
-            let global_track_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-            let global_track_msg = json!({
-                "topic": global_topic,
-                "event": "presence",
-                "payload": {
-                    "type": "presence",
-                    "event": "track",
-                    "payload": {
-                        "room_id": &room_id,
-                        "user_id": &user.id
+                outgoing = rx_out.recv() => {
+                    let Some((data, target)) = outgoing else {
+                        // The room was left.
+                        for (t, join_ref) in [(topic.as_str(), "1"), (GLOBAL_TOPIC, "2")] {
+                            let _ = send_json(&mut socket, &json!({
+                                "topic": t, "event": "phx_leave", "payload": {}, "ref": next_ref().to_string(), "join_ref": join_ref
+                            })).await;
+                        }
+                        let _ = socket.close(None).await;
+                        return;
+                    };
+                    let mut envelope = json!({
+                        "sender": user.id, "senderEmail": user.email, "senderName": user.username,
+                        "session": session, "data": data
+                    });
+                    if let Some(target) = target {
+                        envelope["target"] = json!(target);
                     }
-                },
-                "ref": global_track_ref.to_string(),
-                "join_ref": "2"
-            });
-            let _ = ws_stream.send(Message::Text(global_track_msg.to_string())).await;
-
-            is_connected.store(true, Ordering::Relaxed);
-            let _ = tx_in.send(RealtimeEvent::Connected);
-
-            // Maintain peers map
-            let mut peers: HashMap<String, PeerInfo> = HashMap::new();
-
-            let mut heartbeat_timer = tokio::time::interval(Duration::from_secs(20));
-            let mut poll_outgoing_timer = tokio::time::interval(Duration::from_millis(5));
-
-            loop {
-                tokio::select! {
-                    _ = heartbeat_timer.tick() => {
-                        if !is_running.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let cur_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-                        let hb = json!({
-                            "topic": "phoenix",
-                            "event": "heartbeat",
-                            "payload": {},
-                            "ref": cur_ref.to_string()
-                        });
-                        if ws_stream.send(Message::Text(hb.to_string())).await.is_err() {
-                            break;
-                        }
-
-                        // Periodically refresh presence so Supabase server keeps our presence active
-                        let p_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-                        let p_msg = json!({
-                            "topic": &topic,
-                            "event": "presence",
-                            "payload": {
-                                "type": "presence",
-                                "event": "track",
-                                "payload": {
-                                    "user_email": &user.email,
-                                    "username": &user.username
-                                }
-                            },
-                            "ref": p_ref.to_string(),
-                            "join_ref": "1"
-                        });
-                        let _ = ws_stream.send(Message::Text(p_msg.to_string())).await;
-
-                        // Refresh global room presence
-                        let gp_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-                        let gp_msg = json!({
-                            "topic": global_topic,
-                            "event": "presence",
-                            "payload": {
-                                "type": "presence",
-                                "event": "track",
-                                "payload": {
-                                    "room_id": &room_id,
-                                    "user_id": &user.id
-                                }
-                            },
-                            "ref": gp_ref.to_string(),
-                            "join_ref": "2"
-                        });
-                        let _ = ws_stream.send(Message::Text(gp_msg.to_string())).await;
+                    let message = json!({
+                        "topic": topic, "event": "broadcast", "ref": next_ref().to_string(), "join_ref": "1",
+                        "payload": { "type": "broadcast", "event": "message", "payload": envelope }
+                    });
+                    if send_json(&mut socket, &message).await.is_err() {
+                        break;
                     }
+                }
 
-                    _ = poll_outgoing_timer.tick() => {
-                        if !is_running.load(Ordering::Relaxed) {
-                            let leave_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-                            let leave_msg = json!({
-                                "topic": &topic,
-                                "event": "phx_leave",
-                                "payload": {},
-                                "ref": leave_ref.to_string(),
-                                "join_ref": "1"
-                            });
-                            let _ = ws_stream.send(Message::Text(leave_msg.to_string())).await;
-                            let gp_leave_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-                            let gp_leave_msg = json!({
-                                "topic": global_topic,
-                                "event": "phx_leave",
-                                "payload": {},
-                                "ref": gp_leave_ref.to_string(),
-                                "join_ref": "2"
-                            });
-                            let _ = ws_stream.send(Message::Text(gp_leave_msg.to_string())).await;
-                            let _ = ws_stream.send(Message::Close(None)).await;
-                            break;
-                        }
+                message = socket.next() => {
+                    let text = match message {
+                        Some(Ok(Message::Text(text))) => text,
+                        Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                        Some(Ok(_)) => { last_heard = Instant::now(); continue; }
+                    };
+                    last_heard = Instant::now();
+                    let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                    let (event, payload) = (v["event"].as_str().unwrap_or(""), &v["payload"]);
+                    let is_room = v["topic"].as_str() == Some(topic.as_str());
 
-                        let mut should_exit = false;
-                        loop {
-                            match rx_out.try_recv() {
-                                Ok(data) => {
-                                    let cur_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-                                    let msg = json!({
-                                        "topic": &topic,
-                                        "event": "broadcast",
-                                        "payload": {
-                                            "type": "broadcast",
-                                            "event": "message",
-                                            "payload": {
-                                                "sender": &user.id,
-                                                "senderEmail": &user.email,
-                                                "senderName": &user.username,
-                                                "data": data
-                                            }
-                                        },
-                                        "ref": cur_ref.to_string()
-                                    });
-                                    if ws_stream.send(Message::Text(msg.to_string())).await.is_err() {
-                                        should_exit = true;
-                                        break;
-                                    }
-                                }
-                                Err(crossbeam_channel::TryRecvError::Empty) => break,
-                                Err(crossbeam_channel::TryRecvError::Disconnected) => {
-                                    should_exit = true;
-                                    is_running.store(false, Ordering::Relaxed);
-                                    let leave_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-                                    let leave_msg = json!({
-                                        "topic": &topic,
-                                        "event": "phx_leave",
-                                        "payload": {},
-                                        "ref": leave_ref.to_string(),
-                                        "join_ref": "1"
-                                    });
-                                    let _ = ws_stream.send(Message::Text(leave_msg.to_string())).await;
-                                    let _ = ws_stream.send(Message::Close(None)).await;
-                                    break;
-                                }
-                            }
-                        }
-                        if should_exit || !is_running.load(Ordering::Relaxed) {
-                            break;
-                        }
-                    }
-
-                    msg = ws_stream.next() => {
-                        let Some(msg) = msg else { break; };
-                        let msg = match msg {
-                            Ok(Message::Text(t)) => t,
-                            Ok(Message::Ping(p)) => {
-                                let _ = ws_stream.send(Message::Pong(p)).await;
-                                continue;
-                            }
-                            Ok(Message::Close(_)) | Err(_) => {
+                    match event {
+                        "phx_reply" if v["ref"] == "1" => {
+                            if payload["status"] != "ok" {
+                                eprintln!("[Realtime] Could not join the room: {}", payload["response"]);
                                 break;
                             }
-                            _ => continue,
-                        };
-
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
-                            let msg_topic = v["topic"].as_str().unwrap_or("");
-                            let event = v["event"].as_str().unwrap_or("");
-                            let payload = &v["payload"];
-
-                            if event == "phx_reply" && v["ref"] == "1" {
-                                // Room channel joined successfully! Re-track presence right away
-                                let t_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-                                let t_msg = json!({
-                                    "topic": &topic,
-                                    "event": "presence",
-                                    "payload": {
-                                        "type": "presence",
-                                        "event": "track",
-                                        "payload": {
-                                            "user_email": &user.email,
-                                            "username": &user.username
-                                        }
-                                    },
-                                    "ref": t_ref.to_string(),
-                                    "join_ref": "1"
-                                });
-                                let _ = ws_stream.send(Message::Text(t_msg.to_string())).await;
-                            } else if event == "phx_reply" && v["ref"] == "2" {
-                                // Global presence channel joined successfully! Re-track room presence
-                                let gt_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-                                let gt_msg = json!({
-                                    "topic": global_topic,
-                                    "event": "presence",
-                                    "payload": {
-                                        "type": "presence",
-                                        "event": "track",
-                                        "payload": {
-                                            "room_id": &room_id,
-                                            "user_id": &user.id
-                                        }
-                                    },
-                                    "ref": gt_ref.to_string(),
-                                    "join_ref": "2"
-                                });
-                                let _ = ws_stream.send(Message::Text(gt_msg.to_string())).await;
-                            } else if msg_topic != topic {
-                                // Ignore presence_state / presence_diff from global_topic
-                                continue;
-                            } else if event == "broadcast" {
-                                let inner = &payload["payload"];
-                                let sender = inner["sender"].as_str().unwrap_or("");
-                                if sender == user.id {
-                                    continue;
-                                }
-
-                                if let Some(target) = inner["target"].as_str() {
-                                    if target != user.id {
-                                        continue;
-                                    }
-                                }
-
-                                let sender_email = inner["senderEmail"].as_str().unwrap_or("Unknown").to_string();
-                                let sender_name = inner["senderName"].as_str().unwrap_or(&sender_email).to_string();
-
-                                if let Ok(data) = serde_json::from_value::<SyncData>(inner["data"].clone()) {
-                                    let _ = tx_in.send(RealtimeEvent::Broadcast {
-                                        sender_id: sender.to_string(),
-                                        sender_email,
-                                        sender_name,
-                                        data: Box::new(data),
-                                    });
-                                }
-                            } else if event == "presence_state" {
-                                peers.clear();
-                                if let Some(obj) = payload.as_object() {
-                                    insert_presence_entries(&mut peers, obj, &user.id);
-                                }
-                                eprintln!("[Realtime] Presence state parsed: {} connected peers", peers.len());
-                                let _ = tx_in.send(RealtimeEvent::PeersUpdated(peers.values().cloned().collect()));
-                            } else if event == "presence_diff" {
-                                if let Some(joins) = payload["joins"].as_object() {
-                                    insert_presence_entries(&mut peers, joins, &user.id);
-                                }
-                                if let Some(leaves) = payload["leaves"].as_object() {
-                                    for peer_id in leaves.keys() {
-                                        peers.remove(peer_id);
-                                    }
-                                }
-                                eprintln!("[Realtime] Presence diff parsed: {} connected peers", peers.len());
-                                let _ = tx_in.send(RealtimeEvent::PeersUpdated(peers.values().cloned().collect()));
+                            let track = track_message(&topic, "1", next_ref(), &meta);
+                            if send_json(&mut socket, &track).await.is_err() {
+                                break;
+                            }
+                            failures = 0;
+                            // Anything said while we were away is out of date.
+                            while rx_out.try_recv().is_ok() {}
+                            live.store(true, Ordering::Release);
+                            let _ = tx.send(RealtimeEvent::Connected);
+                        }
+                        "phx_reply" if v["ref"] == "2" => {
+                            let _ = send_json(&mut socket, &track_message(GLOBAL_TOPIC, "2", next_ref(), &global_meta)).await;
+                        }
+                        "phx_error" | "phx_close" if is_room => break,
+                        "presence_state" | "presence_diff" if is_room => {
+                            match payload.as_object() {
+                                Some(state) if event == "presence_state" => presence.replace(state),
+                                _ => presence.apply(payload),
+                            }
+                            let _ = tx.send(RealtimeEvent::Peers {
+                                peers: presence.peers(&user.id),
+                                other_session_leads: presence.other_session_leads(&user.id, &session, joined_at),
+                            });
+                        }
+                        "broadcast" if is_room => {
+                            if let Some(event) = read_broadcast(&payload["payload"], &user.id, &session) {
+                                let _ = tx.send(event);
                             }
                         }
+                        _ => {}
                     }
                 }
             }
-
-            is_connected.store(false, Ordering::Relaxed);
-            let _ = tx_in.send(RealtimeEvent::Disconnected);
-            if !is_running.load(Ordering::Relaxed) {
-                break;
-            }
-            sleep(Duration::from_secs(2)).await;
         }
+
+        live.store(false, Ordering::Release);
+        if tx.send(RealtimeEvent::Disconnected).is_err() || rx_out.is_closed() {
+            return;
+        }
+        failures += 1;
+        sleep(Duration::from_secs(u64::from(failures.min(4)))).await;
     }
 }
 
-fn insert_presence_entries(
-    peers: &mut HashMap<String, PeerInfo>,
-    entries: &serde_json::Map<String, serde_json::Value>,
-    self_user_id: &str,
-) {
-    for (peer_id, presences) in entries {
-        if peer_id == self_user_id {
-            continue;
-        }
-        let metas = if let Some(arr) = presences["metas"].as_array() {
-            arr
-        } else if let Some(arr) = presences.as_array() {
-            arr
-        } else {
-            continue;
-        };
-        for p in metas {
-            let email = p["user_email"]
-                .as_str()
-                .or_else(|| p["userEmail"].as_str())
-                .unwrap_or("User")
-                .to_string();
-            let username = p["username"]
-                .as_str()
-                .or_else(|| p["userName"].as_str())
-                .unwrap_or(&email)
-                .to_string();
-            peers.insert(
-                peer_id.clone(),
-                PeerInfo {
-                    peer_id: peer_id.clone(),
-                    user_email: email,
-                    username,
-                },
-            );
-        }
+fn read_broadcast(envelope: &Value, my_id: &str, session: &str) -> Option<RealtimeEvent> {
+    let id = envelope["sender"].as_str()?;
+    if envelope["target"].as_str().is_some_and(|t| t != my_id) {
+        return None;
     }
+    if id == my_id && envelope["session"].as_str().is_none_or(|s| s == session) {
+        return None;
+    }
+    let text = |name: &str| envelope[name].as_str().filter(|s| !s.is_empty());
+    let data = serde_json::from_value::<SyncData>(envelope["data"].clone()).ok()?;
+    Some(RealtimeEvent::Message {
+        sender: Sender {
+            id: id.to_string(),
+            email: text("senderEmail").unwrap_or(id).to_string(),
+            name: text("senderName").or(text("senderEmail")).unwrap_or("Guest").to_string(),
+        },
+        data: Box::new(data),
+        at: crate::util::now_ms(),
+    })
 }
 
-impl Drop for RealtimeClient {
-    fn drop(&mut self) {
-        self.close();
-    }
-}
-
-/// Subscribes to `realtime:public:rooms_global` to receive live listener counts per room_id.
+/// Live number of people per room, for the lobby.
 pub struct GlobalPresenceClient {
-    rx_counts: crossbeam_channel::Receiver<HashMap<String, usize>>,
-    is_running: Arc<std::sync::atomic::AtomicBool>,
-    abort_handle: tokio::task::AbortHandle,
+    rx: crossbeam_channel::Receiver<HashMap<String, usize>>,
 }
 
 impl GlobalPresenceClient {
     pub fn new() -> Self {
-        let (tx_counts, rx_counts) = crossbeam_channel::unbounded();
-        let is_running = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        let is_run_clone = is_running.clone();
-
-        let handle = tokio::spawn(async move {
-            Self::run_loop(tx_counts, is_run_clone).await;
-        });
-
-        Self {
-            rx_counts,
-            is_running,
-            abort_handle: handle.abort_handle(),
-        }
+        let (tx, rx) = crossbeam_channel::unbounded();
+        tokio::spawn(run_global(tx));
+        Self { rx }
     }
 
     pub fn try_recv(&self) -> Option<HashMap<String, usize>> {
-        let mut latest = None;
-        while let Ok(c) = self.rx_counts.try_recv() {
-            latest = Some(c);
-        }
-        latest
+        self.rx.try_iter().last()
     }
+}
 
-    #[allow(dead_code)]
-    pub fn close(&self) {
-        self.is_running.store(false, Ordering::Relaxed);
-        self.abort_handle.abort();
-    }
-
-    async fn run_loop(
-        tx_counts: crossbeam_channel::Sender<HashMap<String, usize>>,
-        is_running: Arc<std::sync::atomic::AtomicBool>,
-    ) {
-        let ws_url = format!(
-            "{}/realtime/v1/websocket?apikey={}&vsn=1.0.0",
-            SUPABASE_URL.replace("https://", "wss://"),
-            SUPABASE_ANON_KEY
-        );
-        let global_topic = "realtime:public:rooms_global";
-        let ref_counter = AtomicU64::new(2);
-
-        while is_running.load(Ordering::Relaxed) {
-            let Ok((mut ws_stream, _)) = connect_async(&ws_url).await else {
-                if !is_running.load(Ordering::Relaxed) {
-                    break;
-                }
-                sleep(Duration::from_secs(3)).await;
-                continue;
-            };
-
-            let join_msg = json!({
-                "topic": global_topic,
-                "event": "phx_join",
-                "payload": {
-                    "config": {
-                        "broadcast": { "self": false, "ack": false },
-                        "presence": { "enabled": true },
-                        "postgres_changes": [],
-                        "private": false
-                    }
-                },
-                "ref": "1",
-                "join_ref": "1"
-            });
-
-            if ws_stream.send(Message::Text(join_msg.to_string())).await.is_err() {
-                sleep(Duration::from_secs(2)).await;
-                continue;
-            }
-
-            let mut presences: HashMap<String, String> = HashMap::new();
-            let mut heartbeat_timer = tokio::time::interval(Duration::from_secs(25));
-
+async fn run_global(tx: crossbeam_channel::Sender<HashMap<String, usize>>) {
+    loop {
+        if let Ok(mut socket) = connect().await {
+            let mut presence = Presence::default();
+            let mut heartbeat = tokio::time::interval(HEARTBEAT);
+            let mut last_heard = Instant::now();
+            let mut reference = 1u64;
+            let _ = send_json(&mut socket, &join_message(GLOBAL_TOPIC, None, "1")).await;
             loop {
                 tokio::select! {
-                    _ = heartbeat_timer.tick() => {
-                        if !is_running.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        let cur_ref = ref_counter.fetch_add(1, Ordering::Relaxed);
-                        let hb = json!({
-                            "topic": "phoenix",
-                            "event": "heartbeat",
-                            "payload": {},
-                            "ref": cur_ref.to_string()
-                        });
-                        if ws_stream.send(Message::Text(hb.to_string())).await.is_err() {
+                    _ = heartbeat.tick() => {
+                        reference += 1;
+                        let beat = json!({ "topic": "phoenix", "event": "heartbeat", "payload": {}, "ref": reference.to_string() });
+                        if last_heard.elapsed() > SILENCE_LIMIT || send_json(&mut socket, &beat).await.is_err() {
                             break;
                         }
                     }
-
-                    msg = ws_stream.next() => {
-                        let Some(msg) = msg else { break; };
-                        let msg = match msg {
-                            Ok(Message::Text(t)) => t,
-                            Ok(Message::Ping(p)) => {
-                                let _ = ws_stream.send(Message::Pong(p)).await;
-                                continue;
-                            }
-                            Ok(Message::Close(_)) | Err(_) => break,
-                            _ => continue,
+                    message = socket.next() => {
+                        let text = match message {
+                            Some(Ok(Message::Text(text))) => text,
+                            Some(Ok(Message::Close(_)) | Err(_)) | None => break,
+                            Some(Ok(_)) => { last_heard = Instant::now(); continue; }
                         };
-
-                        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&msg) {
-                            let event = v["event"].as_str().unwrap_or("");
-                            let payload = &v["payload"];
-
-                            if event == "presence_state" {
-                                presences.clear();
-                                if let Some(obj) = payload.as_object() {
-                                    parse_global_presences(&mut presences, obj);
-                                }
-                                let _ = tx_counts.send(count_by_room(&presences));
-                            } else if event == "presence_diff" {
-                                if let Some(joins) = payload["joins"].as_object() {
-                                    parse_global_presences(&mut presences, joins);
-                                }
-                                if let Some(leaves) = payload["leaves"].as_object() {
-                                    for key in leaves.keys() {
-                                        presences.remove(key);
-                                    }
-                                }
-                                let _ = tx_counts.send(count_by_room(&presences));
-                            }
+                        last_heard = Instant::now();
+                        let Ok(v) = serde_json::from_str::<Value>(&text) else { continue };
+                        match (v["event"].as_str(), v["payload"].as_object()) {
+                            (Some("presence_state"), Some(state)) => presence.replace(state),
+                            (Some("presence_diff"), _) => presence.apply(&v["payload"]),
+                            _ => continue,
+                        }
+                        if tx.send(count_people(&presence)).is_err() {
+                            return;
                         }
                     }
                 }
             }
-
-            if !is_running.load(Ordering::Relaxed) {
-                break;
-            }
-            sleep(Duration::from_secs(2)).await;
         }
+        sleep(Duration::from_secs(4)).await;
     }
 }
 
-fn parse_global_presences(
-    presences: &mut HashMap<String, String>,
-    entries: &serde_json::Map<String, serde_json::Value>,
-) {
-    for (key, val) in entries {
-        let metas = if let Some(arr) = val["metas"].as_array() {
-            arr
-        } else if let Some(arr) = val.as_array() {
-            arr
-        } else {
-            continue;
+/// People, not connections: one person may have the room open twice.
+fn count_people(presence: &Presence) -> HashMap<String, usize> {
+    let mut rooms: HashMap<String, HashSet<&str>> = HashMap::new();
+    for (key, metas) in &presence.entries {
+        for meta in metas {
+            if let Some(room) = meta["room_id"].as_str().filter(|r| !r.is_empty()) {
+                rooms.entry(room.to_string()).or_default().insert(meta["user_id"].as_str().unwrap_or(key));
+            }
+        }
+    }
+    rooms.into_iter().map(|(room, people)| (room, people.len())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn state(v: Value) -> Presence {
+        let mut p = Presence::default();
+        p.replace(v.as_object().unwrap());
+        p
+    }
+
+    #[test]
+    fn refreshing_presence_does_not_remove_the_person() {
+        let mut p = state(json!({ "a": { "metas": [{ "phx_ref": "1", "username": "Amaya", "user_email": "a@x" }] } }));
+        p.apply(&json!({
+            "joins": { "a": { "metas": [{ "phx_ref": "2", "username": "Amaya", "user_email": "a@x" }] } },
+            "leaves": { "a": { "metas": [{ "phx_ref": "1" }] } }
+        }));
+        assert_eq!(p.peers("me").len(), 1);
+        p.apply(&json!({ "joins": {}, "leaves": { "a": { "metas": [{ "phx_ref": "2" }] } } }));
+        assert!(p.peers("me").is_empty());
+    }
+
+    #[test]
+    fn the_newest_session_of_the_same_person_leads() {
+        let p = state(json!({ "me": { "metas": [
+            { "phx_ref": "1", "session": "old", "joined_at": 10 }, { "phx_ref": "2", "session": "new", "joined_at": 20 }
+        ] } }));
+        assert!(p.other_session_leads("me", "old", 10.0));
+        assert!(!p.other_session_leads("me", "new", 20.0));
+        assert!(p.peers("me").is_empty());
+    }
+
+    #[test]
+    fn ignores_messages_for_others_and_our_own_echo() {
+        let msg = |extra: Value| {
+            let mut m = json!({ "sender": "a", "data": { "type": "chat", "payload": "hi" } });
+            m.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            read_broadcast(&m, "me", "s1")
         };
-        for m in metas {
-            if let Some(room_id) = m["room_id"].as_str() {
-                if !room_id.is_empty() {
-                    presences.insert(key.clone(), room_id.to_string());
-                    break;
-                }
-            }
-        }
+        assert!(msg(json!({})).is_some());
+        assert!(msg(json!({ "target": "someone" })).is_none());
+        assert!(msg(json!({ "sender": "me" })).is_none());
+        assert!(msg(json!({ "sender": "me", "session": "s1" })).is_none());
+        assert!(msg(json!({ "sender": "me", "session": "s2" })).is_some());
     }
-}
-
-fn count_by_room(presences: &HashMap<String, String>) -> HashMap<String, usize> {
-    let mut counts: HashMap<String, usize> = HashMap::new();
-    for room_id in presences.values() {
-        *counts.entry(room_id.clone()).or_insert(0) += 1;
-    }
-    counts
 }

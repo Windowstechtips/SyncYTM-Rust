@@ -1,125 +1,143 @@
-use eframe::egui;
-use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+//! Song pictures, fetched when they are first drawn.
 
-enum ThumbEntry {
+use egui::{self, Color32};
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
+/// Enough for a full screen of rows and some scrolling.
+const MAX_LOADED: usize = 40;
+const RETRY_AFTER: Duration = Duration::from_secs(60);
+
+enum State {
     Loading,
-    Loaded(egui::TextureHandle),
-    Failed,
+    Loaded(Picture),
+    Failed(Instant),
 }
 
+#[derive(Clone)]
+pub struct Picture {
+    pub texture: egui::TextureHandle,
+    /// The picture's main colour.
+    pub color: Color32,
+}
+
+struct Entry {
+    state: State,
+    last_used: Instant,
+}
+
+type Decoded = (egui::ColorImage, Color32);
+
 pub struct ThumbnailCache {
-    entries: HashMap<String, ThumbEntry>,
-    in_flight: HashSet<String>,
-    tx: crossbeam_channel::Sender<(String, Option<egui::ColorImage>)>,
-    rx: crossbeam_channel::Receiver<(String, Option<egui::ColorImage>)>,
-    client: Arc<reqwest::Client>,
+    entries: HashMap<String, Entry>,
+    tx: crossbeam_channel::Sender<(String, Option<Decoded>)>,
+    rx: crossbeam_channel::Receiver<(String, Option<Decoded>)>,
+    client: reqwest::Client,
 }
 
 impl ThumbnailCache {
     pub fn new() -> Self {
         let (tx, rx) = crossbeam_channel::unbounded();
-        let client = Arc::new(
-            reqwest::Client::builder()
-                .user_agent("SyncYTM-Native/0.2.0")
-                .timeout(std::time::Duration::from_secs(10))
-                .build()
-                .unwrap_or_else(|_| reqwest::Client::new()),
-        );
-        Self {
-            entries: HashMap::new(),
-            in_flight: HashSet::new(),
-            tx,
-            rx,
-            client,
-        }
+        let client = crate::util::http();
+        Self { entries: HashMap::new(), tx, rx, client }
     }
 
-    /// Drains any decoded images from background tasks and uploads them as GPU textures.
+    /// Make finished downloads ready to draw.
     pub fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok((url, maybe_img)) = self.rx.try_recv() {
-            self.in_flight.remove(&url);
-            if let Some(color_img) = maybe_img {
-                // Cap texture cache size so memory stays bounded during long sessions
-                if self.entries.len() > 150 {
-                    self.entries.clear();
+        while let Ok((key, decoded)) = self.rx.try_recv() {
+            let state = match decoded {
+                Some((image, color)) => {
+                    let texture = ctx.load_texture(&key, image, egui::TextureOptions::LINEAR);
+                    State::Loaded(Picture { texture, color })
                 }
-                let handle = ctx.load_texture(
-                    format!("thumb:{}", url),
-                    color_img,
-                    egui::TextureOptions::LINEAR,
-                );
-                self.entries.insert(url, ThumbEntry::Loaded(handle));
-            } else {
-                self.entries.insert(url, ThumbEntry::Failed);
+                None => State::Failed(Instant::now()),
+            };
+            self.entries.insert(key, Entry { state, last_used: Instant::now() });
+        }
+        if self.entries.len() > MAX_LOADED {
+            // Forget the ones that have been off screen the longest.
+            let mut ages: Vec<(Instant, String)> = self.entries.iter().map(|(k, e)| (e.last_used, k.clone())).collect();
+            ages.sort();
+            for (_, key) in ages.into_iter().take(self.entries.len() - MAX_LOADED * 3 / 4) {
+                self.entries.remove(&key);
             }
         }
     }
 
-    /// Returns `(TextureId, [width, height])` if loaded, or kicks off an async fetch.
-    pub fn get_or_fetch(&mut self, url: &str) -> Option<(egui::TextureId, [usize; 2])> {
-        let key = url.trim();
-        if key.is_empty() {
+    /// The small picture used in lists.
+    pub fn small(&mut self, ctx: &egui::Context, video_id: &str) -> Option<Picture> {
+        self.get(ctx, video_id, "mqdefault")
+    }
+
+    /// The large picture, or the small one until it has loaded.
+    pub fn large(&mut self, ctx: &egui::Context, video_id: &str) -> Option<Picture> {
+        self.get(ctx, video_id, "hq720").or_else(|| self.small(ctx, video_id))
+    }
+
+    fn get(&mut self, ctx: &egui::Context, video_id: &str, size: &str) -> Option<Picture> {
+        if video_id.is_empty() {
             return None;
         }
-
-        match self.entries.get(key) {
-            Some(ThumbEntry::Loaded(tex)) => return Some((tex.id(), tex.size())),
-            Some(ThumbEntry::Loading) | Some(ThumbEntry::Failed) => return None,
-            None => {}
+        let key = format!("{video_id}/{size}");
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = Instant::now();
+            match &entry.state {
+                State::Loaded(picture) => return Some(picture.clone()),
+                State::Failed(at) if at.elapsed() > RETRY_AFTER => {}
+                _ => return None,
+            }
         }
-
-        if self.in_flight.contains(key) {
-            return None;
-        }
-
-        self.in_flight.insert(key.to_string());
-        self.entries.insert(key.to_string(), ThumbEntry::Loading);
-
-        let url_owned = key.to_string();
-        let tx = self.tx.clone();
-        let client = self.client.clone();
-
+        self.entries.insert(key.clone(), Entry { state: State::Loading, last_used: Instant::now() });
+        let large = size == "hq720";
+        let width = if large { 800 } else { 168 };
+        let (tx, client, ctx) = (self.tx.clone(), self.client.clone(), ctx.clone());
         tokio::spawn(async move {
-            let result = fetch_and_decode(&client, &url_owned).await;
-            let _ = tx.send((url_owned, result));
+            let mut picture = fetch(&client, &key, width).await;
+            if picture.is_none() && large {
+                // Older videos have no HD picture.
+                picture = fetch(&client, &key.replace("hq720", "hqdefault"), width).await;
+            }
+            let _ = tx.send((key, picture));
+            ctx.request_repaint();
         });
-
         None
     }
 }
 
-async fn fetch_and_decode(client: &reqwest::Client, url: &str) -> Option<egui::ColorImage> {
-    let resp = client.get(url).send().await.ok()?;
-    if !resp.status().is_success() {
-        return None;
-    }
-    let bytes = resp.bytes().await.ok()?;
+/// Always built from the video id: a picture address sent by someone else could be used to
+/// learn the IP address of everyone in the room.
+pub fn thumbnail_url(video_id: &str) -> String {
+    format!("https://i.ytimg.com/vi/{video_id}/mqdefault.jpg")
+}
 
-    // Decode image on a blocking thread to keep the Tokio async runtime responsive
+async fn fetch(client: &reqwest::Client, key: &str, width: u32) -> Option<Decoded> {
+    let response = client.get(format!("https://i.ytimg.com/vi/{key}.jpg")).send().await.ok()?.error_for_status().ok()?;
+    let bytes = response.bytes().await.ok()?;
     tokio::task::spawn_blocking(move || {
-        let img = image::load_from_memory(&bytes).ok()?;
-        let rgba = img.to_rgba8();
+        // No larger than it is shown: a decoded picture takes four bytes per pixel.
+        let image = image::load_from_memory(&bytes).ok()?.thumbnail(width, width);
+        let rgba = image.to_rgba8();
+        let color = main_color(&rgba);
         let size = [rgba.width() as usize, rgba.height() as usize];
-        Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+        Some((egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()), color))
     })
     .await
-    .ok()
-    .flatten()
+    .ok()?
 }
 
-/// Returns the best thumbnail URL for a VideoItem, falling back to YouTube's standard mqdefault URL.
-pub fn resolve_thumbnail_url(video_id: &str, thumbnail: Option<&str>) -> Option<String> {
-    if let Some(t) = thumbnail {
-        let trimmed = t.trim();
-        if !trimmed.is_empty() {
-            return Some(trimmed.to_string());
+/// Average colour, weighted towards vivid pixels so that black borders don't turn it grey.
+fn main_color(image: &image::RgbaImage) -> Color32 {
+    let mut sum = [0.0_f32; 3];
+    let mut total = 0.0;
+    for pixel in image.pixels().step_by(37) {
+        let [r, g, b, _] = pixel.0.map(f32::from);
+        let (max, min) = (r.max(g).max(b), r.min(g).min(b));
+        let weight = (max - min) * max + 1.0;
+        for (s, c) in sum.iter_mut().zip([r, g, b]) {
+            *s += c * weight;
         }
+        total += weight;
     }
-    let id = video_id.trim();
-    if !id.is_empty() {
-        Some(format!("https://i.ytimg.com/vi/{}/mqdefault.jpg", id))
-    } else {
-        None
-    }
+    let [r, g, b] = sum.map(|s| (s / total.max(1.0)) as u8);
+    Color32::from_rgb(r, g, b)
 }

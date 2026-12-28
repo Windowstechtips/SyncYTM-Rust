@@ -78,7 +78,7 @@ jobs:
           if (-not (Test-Path $iscc)) {
             choco install innosetup -y --no-progress
           }
-          $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+(?:\.\d+)?)') { $Matches[1] } else { "1.4.2" }
+          $ver = if ($env:GITHUB_REF_NAME -match '^v?(\d+\.\d+(?:\.\d+)?)') { $Matches[1] } else { "1.5.0" }
           & $iscc "/DMyAppVersion=$ver" "installer\syncytm.iss"
 
       - name: Package binary (Unix)
@@ -92,6 +92,7 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'release'
         uses: softprops/action-gh-release@v2
         with:
+          body_path: RELEASE_NOTES.md
           files: |
             dist/syncytm-native-${{ matrix.target_name }}.${{ matrix.archive_ext }}
             dist/SyncYTM-Setup-*.exe

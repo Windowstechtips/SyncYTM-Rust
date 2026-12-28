@@ -1,4 +1,3 @@
-use eframe::egui;
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
@@ -36,7 +35,7 @@ impl TrayManager {
 
         let mut builder = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("SyncYTM - Native Audio Client")
+            .with_tooltip("SyncYTM")
             .with_menu_on_left_click(false);
 
         if let Some(icon) = load_tray_icon() {
@@ -75,6 +74,11 @@ impl TrayManager {
             _tray_icon: tray_icon,
             rx,
         }
+    }
+
+    /// Whether there is an icon to open a hidden window with.
+    pub fn available(&self) -> bool {
+        self._tray_icon.is_some()
     }
 
     pub fn try_recv(&self) -> Option<TrayCommand> {
